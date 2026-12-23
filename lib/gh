@@ -1,6 +1,9 @@
 #!/bin/bash
 # gh inside the sandbox. GH_TOKEN is a marker for the proxy, not a secret:
 # the proxy replaces it with the real token of the marked organization.
+#
+# No here-documents or here-strings: /bin/bash (3.2) writes them to a file in /tmp
+# or the current directory, not TMPDIR, and the sandbox may write neither.
 set -eu
 
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
@@ -8,8 +11,8 @@ lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 listed() {
   local want org
   want=$(lower "$1")
-  IFS=, read -ra orgs <<<"${SBX_ORGS_RESOLVED:-}"
-  for org in "${orgs[@]}"; do
+  IFS=, read -ra orgs < <(printf '%s\n' "${SBX_ORGS_RESOLVED:-}")
+  for org in ${orgs[@]+"${orgs[@]}"}; do
     if [ "$(lower "$org")" = "$want" ]; then
       printf '%s' "$org"
       return 0
@@ -49,7 +52,7 @@ export GH_TOKEN=$marker
 unset GITHUB_TOKEN GH_ENTERPRISE_TOKEN
 # The real gh: the first in PATH after this script's directory.
 self_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
-IFS=: read -ra path_dirs <<<"${PATH-}"
+IFS=: read -ra path_dirs < <(printf '%s\n' "${PATH-}")
 for d in ${path_dirs[@]+"${path_dirs[@]}"}; do
   case $d in /*) ;; *) continue ;; esac
   [ "$(cd "$d" 2>/dev/null && pwd -P)" = "$self_dir" ] && continue

@@ -164,7 +164,8 @@ fi
   exec_list() { (cd "$1" && /usr/bin/find . -path ./node_modules -prune -o -type f -perm +111 -print | /usr/bin/sort); }
   echo
   echo "Executable files (- before, + after):"
-  /usr/bin/diff <(exec_list "$prev") <(exec_list "$tmp/new") | /usr/bin/sed -n 's/^< /- /p; s/^> /+ /p'
+  # diff exits 1 when the lists differ (always on the first install).
+  { /usr/bin/diff <(exec_list "$prev") <(exec_list "$tmp/new") || true; } | /usr/bin/sed -n 's/^< /- /p; s/^> /+ /p'
   echo "(unchanged executables:)"
   /usr/bin/comm -12 <(exec_list "$prev") <(exec_list "$tmp/new") | /usr/bin/sed 's/^/  /'
 } |if [ -t 1 ]; then /usr/bin/less; else /bin/cat; fi

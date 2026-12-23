@@ -55,7 +55,7 @@ See "Remaining risks" for details.
 - The sandbox works in its own place for clones and worktrees (the sandbox's repos, `~/.local/share/local-sandbox/repos/github.com/`). It cannot write the outside repos (`~/repos/src/github.com/` and so on). Git outside never reads files the sandbox wrote and never runs in the sandbox's repos (see "The sandbox's repos" below)
 - Processes started in the sandbox may survive `sclaude` / `sbx` (ones detached with `setsid`). Surviving processes can read and write the terminal (they have no network). If you see suspicious output or lost input after exit, close the terminal
 - The sandbox can write only the sandbox's repos, its own directories, and the files you allow with `extraWrite`
-- Commit signing is delegated to the launcher, which signs with your current gpg key. The key never enters the sandbox
+- Commit signing is delegated to the launcher, which signs with your current gpg key. The key never enters the sandbox. gpg (`gpg.program` of your global git config, default `gpg`) is found and checked on every signing like `command` of values: a name is found in PATH without the directories the sandbox can write, and every symlink hop and the final file must be outside the places the sandbox can write. gpg runs with that PATH. If the check fails, signing fails with the reason
 
 ## Usage
 

@@ -34,15 +34,35 @@ while IFS= read -r -d '' link; do
   esac
 done < <(/usr/bin/find "$root" -type l -print0)
 
-# 3. The CA of the corporate TLS interception, for the proxy's upstream TLS.
-ca="$state/corp-ca.pem"
-tmp_ca=$(/usr/bin/mktemp "$state/corp-ca.XXXXXX")
-# The names of the CA certificates in the System keychain (none by default).
-ca_names=()
-for name in ${ca_names[@]+"${ca_names[@]}"}; do
-  /usr/bin/security find-certificate -a -c "$name" -p /Library/Keychains/System.keychain >>"$tmp_ca" 2>/dev/null || true
+share="$HOME/.local/share/local-sandbox"
+
+# 3. node, from PATH without the directories the sandbox writes (the found
+# path is run as it is: aqua's proxy picks the version of the approved
+# aqua.yaml by the name and the cwd).
+node=
+IFS=: read -ra path_dirs <<<"${PATH-}"
+for d in ${path_dirs[@]+"${path_dirs[@]}"}; do
+  case $d in /*) ;; *) continue ;; esac
+  [ -f "$d/node" ] && [ -x "$d/node" ] || continue
+  dir_real=$(/bin/realpath "$d" 2>/dev/null) || continue
+  node_real=$(/bin/realpath "$d/node" 2>/dev/null) || continue
+  ok=1
+  for p in "$dir_real" "$node_real"; do
+    case $p in
+    "$share" | "$share"/* | /tmp/claude | /tmp/claude/* | /private/tmp/claude | /private/tmp/claude/*) ok= ;;
+    esac
+  done
+  if [ -n "$ok" ]; then
+    node=$d/node
+    break
+  fi
 done
-mv -f "$tmp_ca" "$ca"
+[ -n "$node" ] || die "node is not found in PATH (directories the sandbox writes are skipped)"
+
+# The CA certificates of caCerts, for the proxy's upstream TLS and the sandbox.
+# This also checks the config.
+ca="$state/corp-ca.pem"
+(cd "$root" && "$node" lib/collect-ca.mjs "$ca") || exit 1
 if [ -s "$ca" ]; then
   export NODE_EXTRA_CA_CERTS="$ca"
 else
@@ -52,7 +72,6 @@ fi
 # 4. The directory to start in. Outside (this shell and the user's) never
 # enters the directories the sandbox writes: the sandbox's repos are given
 # with -C, as the first argument, and nothing here cd's into them.
-share="$HOME/.local/share/local-sandbox"
 repos="$share/repos/github.com"
 if [ "${1-}" = -C ]; then
   [ $# -ge 2 ] || die "-C needs a directory"
@@ -71,18 +90,15 @@ else
   esac
 fi
 
-# 5. Run the launcher with the versions in the approved aqua.yaml.
+# 5. Run the launcher.
 export SBX_WORKDIR="$workdir"
 cd "$root"
 case $mode in
 claude)
-  # ANTHROPIC_BASE_URL and ANTHROPIC_CUSTOM_HEADERS come from the caller.
-  exec aqua exec -- node lib/launcher.mjs --mode=claude -- "$@"
+  exec "$node" lib/launcher.mjs --mode=claude -- "$@"
   ;;
 exec)
-  # sbx never forwards the internal API headers.
-  unset ANTHROPIC_CUSTOM_HEADERS
-  exec aqua exec -- node lib/launcher.mjs --mode=exec -- "$@"
+  exec "$node" lib/launcher.mjs --mode=exec -- "$@"
   ;;
 *) die "unknown mode: $mode" ;;
 esac

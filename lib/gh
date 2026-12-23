@@ -29,9 +29,12 @@ owner_of_origin() {
   printf '%s' "${url%%/*}"
 }
 
+# SBX_GH_ORG=<org> (or GHTKN_APP=<org>/write) chooses the organization.
+want=${SBX_GH_ORG:-}
+[ -n "$want" ] || want=${GHTKN_APP%%/*}
 marker=
-if [ -n "${GHTKN_APP:-}" ]; then
-  if org=$(listed "${GHTKN_APP%%/*}"); then
+if [ -n "${SBX_GH_ORG:-}${GHTKN_APP:-}" ]; then
+  if org=$(listed "$want"); then
     marker="sbx-org-$org"
   else
     marker=sbx-org-none
@@ -44,4 +47,15 @@ fi
 
 export GH_TOKEN=$marker
 unset GITHUB_TOKEN GH_ENTERPRISE_TOKEN
-exec aqua exec -- gh "$@"
+# The real gh: the first in PATH after this script's directory.
+self_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+IFS=: read -ra path_dirs <<<"${PATH-}"
+for d in ${path_dirs[@]+"${path_dirs[@]}"}; do
+  case $d in /*) ;; *) continue ;; esac
+  [ "$(cd "$d" 2>/dev/null && pwd -P)" = "$self_dir" ] && continue
+  if [ -f "$d/gh" ] && [ -x "$d/gh" ]; then
+    exec "$d/gh" "$@"
+  fi
+done
+echo "sandbox: gh is not found in PATH" >&2
+exit 127

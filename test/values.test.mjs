@@ -1,0 +1,146 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { test } from 'node:test'
+import { staticErrors } from '../lib/config.mjs'
+import {
+  CommandValue,
+  certificateBlocks,
+  filteredPath,
+  headerLines,
+  parseValue,
+  resolveCommand,
+  runCommand,
+  valueSpecErrors,
+} from '../lib/values.mjs'
+
+function tmp() {
+  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-values-')))
+}
+
+function exe(p, body = '#!/bin/sh\necho ok\n') {
+  fs.mkdirSync(path.dirname(p), { recursive: true })
+  fs.writeFileSync(p, body, { mode: 0o755 })
+  return p
+}
+
+test('PATH drops relative entries and places the sandbox writes', () => {
+  const w = tmp()
+  assert.equal(filteredPath(`/usr/bin:rel::${w}/bin:/bin`, [w]), '/usr/bin:/bin')
+})
+
+test('commands are found in PATH outside the places the sandbox writes', () => {
+  const d = tmp()
+  const writable = path.join(d, 'w')
+  exe(path.join(writable, 'bin/tool'))
+  exe(path.join(d, 'safe/tool'))
+  const p = resolveCommand('tool', { pathEnv: `${writable}/bin:${d}/safe`, roots: [writable], home: d })
+  assert.equal(p, path.join(d, 'safe/tool'))
+  assert.throws(() => resolveCommand('tool', { pathEnv: `${writable}/bin`, roots: [writable], home: d }), /not found/)
+  assert.throws(() => resolveCommand('a/tool', { pathEnv: '', roots: [], home: d }), /relative path/)
+})
+
+test('every symlink hop must be outside the places the sandbox writes', () => {
+  const d = tmp()
+  const writable = path.join(d, 'w')
+  exe(path.join(writable, 'real'))
+  fs.mkdirSync(path.join(d, 'bin'))
+  // A link outside pointing into the writable place.
+  fs.symlinkSync(path.join(writable, 'real'), path.join(d, 'bin/tool'))
+  assert.throws(() => resolveCommand('tool', { pathEnv: `${d}/bin`, roots: [writable], home: d }), /sandbox can write/)
+  // A link outside pointing to a link inside the writable place.
+  exe(path.join(d, 'safe/real'))
+  fs.symlinkSync(path.join(d, 'safe/real'), path.join(writable, 'hop'))
+  fs.symlinkSync(path.join(writable, 'hop'), path.join(d, 'bin/tool2'))
+  assert.throws(() => resolveCommand('tool2', { pathEnv: `${d}/bin`, roots: [writable], home: d }), /sandbox can write/)
+  // A link chain fully outside is returned as the link, not its target.
+  fs.symlinkSync(path.join(d, 'safe/real'), path.join(d, 'bin/tool3'))
+  assert.equal(resolveCommand('tool3', { pathEnv: `${d}/bin`, roots: [writable], home: d }), path.join(d, 'bin/tool3'))
+})
+
+test('values are parsed by format', () => {
+  assert.deepEqual(parseValue('  abc \n', {}), { value: 'abc', expiresAt: undefined })
+  assert.throws(() => parseValue(' \n', {}), /empty/)
+  const json = JSON.stringify({ a: { t: 'x', e: 123 }, s: '2026-01-01T00:00:00Z' })
+  assert.deepEqual(parseValue(json, { format: 'json', tokenField: 'a.t', expiresField: 'a.e' }), { value: 'x', expiresAt: 123 })
+  assert.equal(parseValue(json, { format: 'json', tokenField: 'a.t', expiresField: 's' }).expiresAt, Date.parse('2026-01-01T00:00:00Z'))
+  assert.throws(() => parseValue(json, { format: 'json', tokenField: 'a.x' }), /a\.x/)
+  assert.throws(() => parseValue('nope', { format: 'json', tokenField: 'a' }), /not JSON/)
+})
+
+test('value specs are checked', () => {
+  assert.deepEqual(valueSpecErrors({ command: ['ghtkn', 'get'], format: 'json', tokenField: 'access_token' }, 'x'), [])
+  assert.ok(valueSpecErrors({ command: [] }, 'x').length > 0)
+  assert.ok(valueSpecErrors({ command: ['./a'] }, 'x').length > 0)
+  assert.ok(valueSpecErrors({ command: ['a'], format: 'json' }, 'x').length > 0)
+  assert.ok(valueSpecErrors({ command: ['a'], cacheSeconds: -1 }, 'x').length > 0)
+  assert.ok(valueSpecErrors({ command: ['a'], extra: 1 }, 'x').length > 0)
+})
+
+test('inject entries are checked', () => {
+  const lines = { command: ['tool'] }
+  assert.deepEqual(staticErrors({ inject: [{ url: 'https://api.example.com/v1', headerLines: lines }] }), [])
+  assert.ok(staticErrors({ inject: [{ url: 'https://api.github.com', headerLines: lines }] }).length > 0)
+  assert.ok(staticErrors({ inject: [{ url: 'http://api.example.com', headerLines: lines }] }).length > 0)
+  assert.ok(staticErrors({ inject: [{ url: 'https://api.example.com:8443', headerLines: lines }] }).length > 0)
+  assert.ok(staticErrors({ inject: [{ url: 'https://a.example.com' }] }).length > 0)
+  assert.ok(staticErrors({ inject: [{ url: 'https://a.example.com', urlEnv: 'X', headerLines: lines }] }).length > 0)
+  assert.ok(staticErrors({ inject: [{ urlEnv: 'X', headers: [{ name: 'X-A', fixed: 'v', value: lines }] }] }).length > 0)
+  assert.ok(staticErrors({ inject: [{ urlEnv: 'X', headers: [{ name: 'X-A', fixed: 'v' }], placeholderEnv: { BASH_ENV: 'x' } }] }).length > 0)
+  assert.deepEqual(staticErrors({ inject: [{ urlEnv: 'X', modes: ['exec'], headers: [{ name: 'X-A', fixed: 'v' }] }] }), [])
+})
+
+test('runCommand runs the found path with the filtered PATH and the cwd', async () => {
+  const d = tmp()
+  exe(path.join(d, 'bin/show'), '#!/bin/sh\nprintf "%s|%s|%s" "$PATH" "$(pwd -P)" "$1"\n')
+  const out = await runCommand(['show', 'arg'], { pathEnv: `${d}/bin:rel`, roots: [], home: d, cwd: d, env: {} })
+  assert.equal(out, `${d}/bin|${d}|arg`)
+  exe(path.join(d, 'bin/fail'), '#!/bin/sh\nexit 3\n')
+  await assert.rejects(runCommand(['fail'], { pathEnv: `${d}/bin`, roots: [], home: d, cwd: d, env: {} }), /exit 3/)
+})
+
+test('CommandValue caches by expiry and cacheSeconds', async () => {
+  let calls = 0
+  let now = Date.now()
+  const realNow = Date.now
+  Date.now = () => now
+  try {
+    const exp = new CommandValue(
+      { format: 'json', tokenField: 't', expiresField: 'e' },
+      { argv: ['x'], run: async () => (calls++, JSON.stringify({ t: `v${calls}`, e: now + 60 * 60 * 1000 })) },
+    )
+    assert.equal(await exp.get(), 'v1')
+    now += 30 * 60 * 1000
+    assert.equal(await exp.get(), 'v1')
+    now += 25 * 60 * 1000 // within 10 minutes of the expiry
+    assert.equal(await exp.get(), 'v2')
+
+    calls = 0
+    const once = new CommandValue({ cacheSeconds: 0 }, { argv: ['x'], run: async () => `h${++calls}` })
+    assert.equal(await once.get(), 'h1')
+    now += 24 * 60 * 60 * 1000
+    assert.equal(await once.get(), 'h1')
+
+    calls = 0
+    let fail = false
+    const cached = new CommandValue({ cacheSeconds: 60 }, { argv: ['x'], run: async () => {
+      if (fail) throw new Error('down')
+      return `c${++calls}`
+    } })
+    assert.equal(await cached.get(), 'c1')
+    now += 61 * 1000
+    assert.equal(await cached.get(), 'c2')
+    fail = true
+    now += 61 * 1000
+    assert.equal(await cached.get(), 'c2') // the old value on failure
+  } finally {
+    Date.now = realNow
+  }
+})
+
+test('header lines and certificate blocks are parsed', () => {
+  assert.deepEqual(headerLines('A: 1\r\nbad\n B : x:y \n'), [['A', '1'], ['B', 'x:y']])
+  const pem = '-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----'
+  assert.deepEqual(certificateBlocks(`junk\n${pem}\n-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n${pem}`), [pem, pem])
+})

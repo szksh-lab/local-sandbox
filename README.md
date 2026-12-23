@@ -48,9 +48,8 @@ See "Remaining risks" for details.
 
 ## Overview
 
-- The launcher's proxy, running outside the sandbox, adds the GitHub token and the credentials of an internal API to requests. For the internal API it adds the headers in `ANTHROPIC_CUSTOM_HEADERS` and the claude.ai OAuth access token in the keychain (`Claude Code-credentials`). No real credential is passed into the sandbox. Claude Code refuses to start without a credential, so only a non-secret placeholder `ANTHROPIC_AUTH_TOKEN=sbx-placeholder` is passed, and the proxy replaces it with the real one
-- The launcher never refreshes the claude.ai token. It only reads the keychain again when the token is about to expire. If it expires while you are not using Claude Code outside the sandbox, start `claude` outside to refresh it
-- Credential files of ghtkn, gh, AWS and others, the records in `~/.claude`, and the keychain files cannot be read from inside the sandbox
+- The launcher's proxy, running outside the sandbox, adds GitHub tokens and the credentials of the APIs you configure (`inject`) to requests. The values come from commands you configure, run outside the sandbox. No real credential is passed into the sandbox; where a client refuses to start without one, a non-secret placeholder is passed (`placeholderEnv`) and the proxy replaces it
+- Credential files of gh, AWS and others (`denyRead`), the records in `~/.claude`, and the keychain files cannot be read from inside the sandbox
 - When the starting terminal is a tty, ioctl is allowed on that terminal only, for Claude Code's screen (srt's `allowPty`). The launcher appends rules to the profile srt generates, denying reads and writes of other terminals (other tabs, for example) and typing into the terminal (TIOCSTI, which could type commands into the outer shell). When you upgrade srt, check that the shape of the profile `lib/profile.mjs` relies on has not changed (if it has, the launcher refuses to start)
 - New terminals (pty) cannot be opened inside the sandbox (`script`, expect, tests using node-pty and so on fail)
 - The sandbox works in its own place for clones and worktrees (the sandbox's repos, `~/.local/share/local-sandbox/repos/github.com/`). It cannot write the outside repos (`~/repos/src/github.com/` and so on). Git outside never reads files the sandbox wrote and never runs in the sandbox's repos (see "The sandbox's repos" below)
@@ -75,16 +74,17 @@ SBX_ORGS=example-org sclaude       # narrow the organizations to use (the first 
 - If the sandbox replaces `repos/github.com` with a symlink, every start with `-C` is refused. Start once without `-C` from an outside directory, and the launcher recreates it
 - `sclaude` adds `--add-dir <the sandbox's repos>` and a guide to cloning and creating worktrees in the sandbox's repos (`--append-system-prompt-file`) to Claude Code's arguments (not for subcommands). The confirmation of `--add-dir` ("Adding a new directory") shows at every start, because the answer lasts only for the session. To skip it, set `trustSandboxRepos` in `config.json` to true (see the table below). A session started in an outside directory can also edit files in the sandbox's repos
 - The `settings.json` of Claude Code in the sandbox is a copy made from `~/.claude/settings.json` at every start (without the deny rules of "Settings of Claude Code outside" below). Restart after changing it outside. Changes made inside (`/config` and so on) are lost at the next start. It refuses to start if `~/.claude/settings.json` cannot be read as JSON
-- If a token cannot be obtained, run `ghtkn auth <org>/write` outside the sandbox (the next request succeeds without restarting)
+- If a token cannot be obtained, the launcher shows the `hint` of the config. Fix it outside the sandbox (the next request succeeds without restarting)
+- `sclaude` refuses to start without an `inject` entry for Claude Code's API (see "Credentials")
 - Your `claude` command is unchanged
 
 ### git and gh in the sandbox
 
 - You cannot push to `main` or `master`. Merging through REST, updating refs directly, and committing or deleting files directly are refused too. Merge outside the sandbox
-- You can push only to repositories of the configured organizations (`orgs` in `config.json`). SSH remotes do not work
-- gh uses the token of the owner of origin. Choose another with `GHTKN_APP=<org>/write`
+- You can push only to repositories of the configured organizations (`github.orgs` in the config). SSH remotes do not work
+- gh uses the token of the owner of origin. Choose another with `SBX_GH_ORG=<org>` (`GHTKN_APP=<org>/write` works too)
 - Signatures cannot be verified (`git log --show-signature` and so on)
-- aqua's `policy allow` records in the sandbox are replaced with the outside records at every start. In a repository with a local registry, run `aqua policy allow` in the sandbox again after each start
+- If you use aqua, its `policy allow` records in the sandbox are replaced with the outside records at every start. In a repository with a local registry, run `aqua policy allow` in the sandbox again after each start
 
 ### The sandbox's repos
 
@@ -213,7 +213,7 @@ Entries containing `.local/share/local-sandbox`, and entries where `/tmp/claude`
 
 - Creating directories under `extraWrite` (the sandbox can write only files matching its patterns)
 - docker, terminal multiplexers and so on
-- `ghtkn auth`, `gh auth`, pushing to organizations not configured, merging PRs
+- Logging in to the tools that issue tokens, `gh auth`, pushing to organizations not configured, merging PRs
 - Editing `.claude/` (skills and so on), `.vscode` and `.idea` of the outside repos
 
 ## Install and update
@@ -260,7 +260,10 @@ Arrays in your file are appended to the defaults (you cannot remove a default en
 
 ```json
 {
-  "orgs": ["your-org"],
+  "github": {
+    "orgs": ["your-org"],
+    "token": { "command": ["ghtkn", "get", "-f", "json", "-m", "30m", "{org}/write"], "format": "json", "tokenField": "access_token", "expiresField": "expiration_date" }
+  },
   "extraWrite": [{ "dir": "~/notes/tasks", "files": ["*/*.md"] }],
   "outerRepos": ["~/repos/src/github.com"],
   "setEnv": { "WORKTRUNK_WORKTREE_PATH": "{SBX_REPOS}/{{ owner }}/{{ remote_repo }}+worktrees/{{ branch }}" }
@@ -270,9 +273,12 @@ Arrays in your file are appended to the defaults (you cannot remove a default en
 | key | merge | meaning |
 |-----|-------|---------|
 |-----|---------|
-| `orgs` | replaced | Organizations you can use. Tokens come from the ghtkn App `<org>/write`. The first is the default |
+| `github` | replaced | `orgs`: organizations you can push to and whose tokens are used (the first is the default; narrow with `SBX_ORGS`). `token`: the value command printing the token of `{org}`. Without organizations, GitHub is read without a token and nothing is written (see "Credentials") |
+| `inject` | appended | Headers to add to requests to other APIs (see "Credentials") |
+| `caCerts` | appended | CA certificates to trust: `{"path": "..."}` or `{"command": [...]}` printing PEM. Used by the proxy and in the sandbox. Elements that fail are skipped. A `path` in a place the sandbox can write stops the launcher |
+| `claudePath` | replaced | The `claude` to run in the sandbox (default: `claude` in PATH, outside the places the sandbox can write) |
 | `allowedDomains` | appended | Destinations allowed to connect to |
-| `writeAllow` | appended | (host, path) pairs where methods other than GET and HEAD are allowed, besides GitHub and the internal API. With `keepAuthorization`, the sandbox's `Authorization` is kept (for HTTP MCP servers authenticated with OAuth) |
+| `writeAllow` | appended | (host, path) pairs where methods other than GET and HEAD are allowed, besides GitHub and `inject`. With `keepAuthorization`, the sandbox's `Authorization` is kept (for HTTP MCP servers authenticated with OAuth) |
 | `denyRead` | appended | Paths that cannot be read from inside the sandbox |
 | `claudeReadable` | appended | What Claude Code in the sandbox can read under `~/.claude`. `plugins/data` (where plugins may store tokens) is not included |
 | `claudeJsonKeys` | appended | Keys of `~/.claude.json` copied for the sandbox. From `mcpServers`, `headers`, `headersHelper`, and `env` entries whose names look like tokens or secrets are removed |
@@ -284,15 +290,87 @@ Arrays in your file are appended to the defaults (you cannot remove a default en
 | `setEnv` | replaced | Environment variables set in the sandbox, as `{"NAME": "value"}`. `{SBX_REPOS}` in values is replaced with the sandbox's repos. The names refused for `env` and names starting with `SBX_` are refused. The launcher's own variables win |
 | `claudeSystemPrompt` | replaced | Text appended to the guide `sclaude` gives Claude Code in the sandbox. `{SBX_REPOS}` is replaced with the sandbox's repos |
 
+## Credentials
+
+Every credential is a *value command*: a command run outside the sandbox that prints the value.
+
+| key | meaning |
+|-----|---------|
+| `command` | The command and its arguments (no shell). The first is a name, found in PATH without the directories the sandbox can write, or an absolute path (`~/` is expanded). Every symlink hop and the final file must be outside the places the sandbox can write; this is checked on every run. The found path is run as it is (aqua's proxies need their names) |
+| `format` | `text` (stdout, trimmed) or `json` |
+| `tokenField` | For `json`, where the value is (`a.b.c`) |
+| `expiresField` | For `json`, where the expiry is (optional): an ISO 8601 string or epoch milliseconds |
+| `cacheSeconds` | Without an expiry, how long a value is reused (default 300). `0`: taken once at start |
+| `hint` | What to show when the value cannot be obtained (optional) |
+
+- Commands run in the approved copy (with its `aqua.yaml`, if you use aqua) with that PATH, and fail after 30 seconds. Their output is never logged
+- A value with an expiry is refreshed 10 minutes before it; until it expires, the old value is used if refreshing fails. Refreshes are tried at most once per 30 seconds
+- Every value a mode uses is taken once at start; the launcher refuses to start if one cannot be obtained
+
+### GitHub
+
+`github.token.command` runs once per organization, with `{org}` replaced. The example in "Configuration" uses [ghtkn](https://github.com/suzuki-shunsuke/ghtkn); anything printing a token works (`["gh", "auth", "token"]` with `format` `text`, for example). Writes are limited as described in "git and gh in the sandbox", whatever the token can do.
+
+### Other APIs (`inject`)
+
+Each element adds headers to requests to one URL: the https requests on port 443 to its host, under its path, of any method. The host is added to `allowedDomains`. The sandbox's own credential headers (`Authorization`, `Cookie` and so on) are removed from those requests.
+
+| key | meaning |
+|-----|---------|
+| `url` / `urlEnv` | The URL, or the name of the variable holding it. For `sclaude`, `env` of `~/.claude/settings.json` is taken over the environment (Claude Code in the sandbox does the same). An element whose variable is unset is skipped. GitHub hosts, schemes other than https and ports other than 443 stop the launcher |
+| `modes` | `claude` (`sclaude`) and/or `exec` (`sbx`). Default `["claude"]` |
+| `headerLines` | A value command printing `Name: value` lines |
+| `headers` | `[{"name": "...", "prefix": "Bearer ", "value": <value command>}]`, or `"fixed": "..."` for a non-secret value |
+| `placeholderEnv` | Non-secret variables passed into the sandbox when the element is used (Claude Code refuses to start without a credential) |
+
+`sclaude` needs an element for the API Claude Code uses: the proxy removes credentials and denies writes elsewhere, so Claude Code cannot reach its API or log in inside the sandbox. To tell Claude Code the URL, pass the variable with `claudeEnv`. `ANTHROPIC_CUSTOM_HEADERS` is always empty in the sandbox.
+
+An example for an API gateway that takes the claude.ai login of Claude Code outside (macOS keychain) and extra headers. Not verified for other setups, such as an Anthropic API key (`x-api-key`):
+
+```json
+{
+  "claudeEnv": ["ANTHROPIC_BASE_URL"],
+  "inject": [
+    {
+      "urlEnv": "ANTHROPIC_BASE_URL",
+      "headerLines": { "command": ["/usr/bin/printenv", "ANTHROPIC_CUSTOM_HEADERS"], "cacheSeconds": 0 },
+      "headers": [
+        {
+          "name": "Authorization",
+          "prefix": "Bearer ",
+          "value": {
+            "command": ["/usr/bin/security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+            "format": "json",
+            "tokenField": "claudeAiOauth.accessToken",
+            "expiresField": "claudeAiOauth.expiresAt",
+            "hint": "start claude outside the sandbox to log in again"
+          }
+        }
+      ],
+      "placeholderEnv": { "ANTHROPIC_AUTH_TOKEN": "sbx-placeholder" }
+    }
+  ]
+}
+```
+
+The launcher never refreshes the claude.ai token; it reads the keychain again when the token is about to expire. If it expires while you are not using Claude Code outside, start `claude` outside to refresh it.
+
+## Tools
+
+- `node` (for the launcher) is found in PATH without `~/.local/share/local-sandbox/` and `/tmp/claude`. If you use aqua, its proxy picks the version in the approved `aqua.yaml`
+- `claude` is found by the launcher (or `claudePath`); `gh` in the sandbox is found in the sandbox's PATH (`~/.local/bin` is not in it)
+- aqua is optional. If its root directory exists, the sandbox gets its own `AQUA_ROOT_DIR` and a copy of the `policy allow` records
+- `sbx-approve` uses aqua (`aqua exec -- npm ci`)
+
 ## Locations
 
 | path | contents | from the sandbox |
 |------|----------|------------------|
 | `~/.local/state/local-sandbox/installed/`, `current` | approved launchers | readable, not writable |
-| `~/.local/state/local-sandbox/` (zdotdir, gh, npmrc, corp-ca.pem, the signing socket) | settings the launcher writes | readable, not writable |
+| `~/.local/state/local-sandbox/` (zdotdir, gh, npmrc, corp-ca.pem (`caCerts`), the signing socket) | settings the launcher writes | readable, not writable |
 | `~/.local/state/local-sandbox/log/` | the launcher's log | not readable |
 | `~/.local/share/local-sandbox/claude/` | the config directory of Claude Code in the sandbox (`CLAUDE_CONFIG_DIR`) | writable |
-| `~/.local/share/local-sandbox/tmp/`, `cache/` | `TMPDIR` and Claude Code's temporary directory (`CLAUDE_CODE_TMPDIR`), caches of Go, npm and aqua | writable |
+| `~/.local/share/local-sandbox/tmp/`, `cache/` | `TMPDIR` and Claude Code's temporary directory (`CLAUDE_CODE_TMPDIR`), caches of Go, npm and aqua (if used) | writable |
 | `~/.local/share/local-sandbox/repos/github.com/` | the sandbox's repos (`SBX_REPOS`) | writable |
 | `~/repos/src/github.com/` and so on | the outside repos | readable, not writable (except `extraWrite`) |
 

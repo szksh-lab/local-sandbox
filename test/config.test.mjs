@@ -110,3 +110,51 @@ test('setEnv, claudeReadable and outerRepos are checked', () => {
   writeUser(home, { outerRepos: ['~/.local/share'] })
   assert.throws(() => loadConfig({ srcDir, home, env: {} }), /outerRepos/)
 })
+
+test('elements of env, claudeEnv, allowedDomains, denyRead and claudeJsonKeys must be strings', () => {
+  assert.deepEqual(staticErrors({ env: ['HOME', null, 1], claudeEnv: [true] }), [
+    'env: null must be a string',
+    'env: 1 must be a string',
+    'claudeEnv: true must be a string',
+  ])
+  assert.deepEqual(staticErrors({ allowedDomains: [['a']], denyRead: [{}], claudeJsonKeys: [false] }), [
+    'allowedDomains: ["a"] must be a string',
+    'denyRead: {} must be a string',
+    'claudeJsonKeys: false must be a string',
+  ])
+  // A non-string element is not also reported as a name that changes bash.
+  assert.deepEqual(staticErrors({ env: [{}, 'BASH_ENV'] }), [
+    'env: {} must be a string',
+    'env cannot have BASH_ENV: they change how bash runs outside the sandbox',
+  ])
+  // An empty string is a string: env still refuses it as a name, the others accept it.
+  assert.deepEqual(staticErrors({ env: [''] }), ['env cannot have : they change how bash runs outside the sandbox'])
+  assert.deepEqual(staticErrors({ denyRead: [''] }), [])
+  assert.deepEqual(staticErrors({ env: 'HOME' }), ['env must be an array of strings'])
+  assert.deepEqual(staticErrors({}), [])
+})
+
+test('non-string elements in the user config fail with a config error', () => {
+  for (const [user, want] of [
+    [{ env: [null] }, /env: null must be a string/],
+    [{ env: null }, /env: null must be a string/],
+    [{ claudeEnv: [['B']] }, /claudeEnv: \["B"\] must be a string/],
+    [{ denyRead: { a: 1 } }, /denyRead: \{"a":1\} must be a string/],
+  ]) {
+    const home = tmpHome()
+    writeUser(home, user)
+    assert.throws(() => loadConfig({ srcDir, home, env: {} }), want, JSON.stringify(user))
+  }
+  const home = tmpHome()
+  writeUser(home, { env: 'FOO' })
+  assert.ok(loadConfig({ srcDir, home, env: {} }).config.env.includes('FOO'))
+})
+
+test('string array keys missing from the defaults load as empty arrays', () => {
+  const src = tmpHome()
+  fs.writeFileSync(path.join(src, 'config.json'), '{}')
+  const { config } = loadConfig({ srcDir: src, home: tmpHome(), env: {} })
+  for (const key of ['allowedDomains', 'denyRead', 'claudeJsonKeys', 'env', 'claudeEnv']) assert.deepEqual(config[key], [], key)
+  fs.writeFileSync(path.join(src, 'config.json'), '{"env": "HOME"}')
+  assert.throws(() => loadConfig({ srcDir: src, home: tmpHome(), env: {} }), /env must be an array of strings/)
+})

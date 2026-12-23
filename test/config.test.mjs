@@ -1,0 +1,112 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { extraWriteRules, loadConfig, mergeConfig, scanExtraWrite, staticErrors, userConfigPath } from '../lib/config.mjs'
+
+const srcDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+function tmpHome() {
+  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-config-')))
+}
+
+function writeUser(home, obj) {
+  const p = path.join(home, '.config/local-sandbox/config.json')
+  fs.mkdirSync(path.dirname(p), { recursive: true })
+  fs.writeFileSync(p, JSON.stringify(obj))
+  return p
+}
+
+test('the user config is under XDG_CONFIG_HOME when it is absolute', () => {
+  assert.equal(userConfigPath({ XDG_CONFIG_HOME: '/x' }, '/h'), '/x/local-sandbox/config.json')
+  assert.equal(userConfigPath({ XDG_CONFIG_HOME: 'rel' }, '/h'), '/h/.config/local-sandbox/config.json')
+  assert.equal(userConfigPath({}, '/h'), '/h/.config/local-sandbox/config.json')
+})
+
+test('arrays are appended, other keys replaced', () => {
+  const m = mergeConfig({ allowedDomains: ['a'], orgs: ['x'], denyRead: ['~/.aws'] }, { allowedDomains: ['b'], orgs: ['y'] })
+  assert.deepEqual(m, { allowedDomains: ['a', 'b'], orgs: ['y'], denyRead: ['~/.aws'] })
+})
+
+test('the defaults load without a user config', () => {
+  const home = tmpHome()
+  const { config } = loadConfig({ srcDir, home, env: {} })
+  assert.ok(config.allowedDomains.includes('github.com'))
+  assert.deepEqual(config.outerRepos, [])
+})
+
+test('unknown keys in the user config fail', () => {
+  const home = tmpHome()
+  writeUser(home, { tasksDir: '~/x' })
+  assert.throws(() => loadConfig({ srcDir, home, env: {} }), /unknown keys tasksDir/)
+})
+
+test('a user config in a place the sandbox writes fails', () => {
+  const home = tmpHome()
+  const xdg = path.join(home, '.local/share/local-sandbox/xdg')
+  fs.mkdirSync(path.join(xdg, 'local-sandbox'), { recursive: true })
+  fs.writeFileSync(path.join(xdg, 'local-sandbox/config.json'), '{}')
+  assert.throws(() => loadConfig({ srcDir, home, env: { XDG_CONFIG_HOME: xdg } }), /sandbox can write/)
+})
+
+test('extraWrite patterns are restricted', () => {
+  const bad = ['**/*.md', '.github/*.md', 'a/../b.md', '/abs.md', 'a?.md', 'a//b.md', '']
+  for (const f of bad) {
+    assert.ok(staticErrors({ extraWrite: [{ dir: '/d', files: [f] }] }).length > 0, f)
+  }
+  assert.deepEqual(staticErrors({ extraWrite: [{ dir: '~/d', files: ['*/*.md', '*/task.yaml'] }] }), [])
+  assert.ok(staticErrors({ extraWrite: [{ dir: '/d*', files: ['*.md'] }] }).length > 0)
+  assert.ok(staticErrors({ extraWrite: [{ dir: 'rel', files: ['*.md'] }] }).length > 0)
+})
+
+test('extraWrite dirs in the sandbox places, under a dot segment, or in a git dir fail', () => {
+  const home = tmpHome()
+  for (const dir of ['~/.local/share/local-sandbox/x', '~/.local/state/local-sandbox', '~/.hidden/tasks']) {
+    writeUser(home, { extraWrite: [{ dir, files: ['*.md'] }] })
+    assert.throws(() => loadConfig({ srcDir, home, env: {} }), /extraWrite/, dir)
+  }
+  const gitDir = path.join(home, 'repo.git')
+  fs.mkdirSync(path.join(gitDir, 'objects'), { recursive: true })
+  fs.writeFileSync(path.join(gitDir, 'HEAD'), 'ref: refs/heads/main\n')
+  writeUser(home, { extraWrite: [{ dir: '~/repo.git/info', files: ['*.md'] }] })
+  assert.throws(() => loadConfig({ srcDir, home, env: {} }), /git dir/)
+})
+
+test('extraWrite dirs are resolved to their real paths', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'real/tasks'), { recursive: true })
+  fs.symlinkSync(path.join(home, 'real'), path.join(home, 'link'))
+  const rules = extraWriteRules({ extraWrite: [{ dir: '~/link/tasks', files: ['*/*.md'] }] }, home)
+  assert.deepEqual(rules.allow, [`${home}/real/tasks/*/*.md`])
+  assert.deepEqual(rules.deny, [`${home}/real/tasks/**/.*`])
+})
+
+test('scanExtraWrite removes symlinks and reports wildcard names and matching directories', () => {
+  const home = tmpHome()
+  const dir = path.join(home, 'tasks')
+  fs.mkdirSync(path.join(dir, 'a/b.md'), { recursive: true })
+  fs.mkdirSync(path.join(dir, 'w*'), { recursive: true })
+  fs.writeFileSync(path.join(dir, 'a/ok.md'), '')
+  fs.symlinkSync('/etc', path.join(dir, 'link'))
+  fs.symlinkSync('/etc/hosts', path.join(dir, 'a/l.md'))
+  const warnings = []
+  const problems = scanExtraWrite({ extraWrite: [{ dir, files: ['*/*.md'] }] }, home, (m) => warnings.push(m))
+  assert.equal(warnings.length, 2)
+  assert.ok(!fs.existsSync(path.join(dir, 'link')) && !fs.existsSync(path.join(dir, 'a/l.md')))
+  assert.deepEqual(problems.sort(), [`${dir}/a/b.md is a directory matching */*.md`, `${dir}/w* has *, ?, [ or ] in its name`])
+})
+
+test('setEnv, claudeReadable and outerRepos are checked', () => {
+  assert.ok(staticErrors({ setEnv: { BASH_ENV: 'x' } }).length > 0)
+  assert.ok(staticErrors({ setEnv: { SBX_REPOS: 'x' } }).length > 0)
+  assert.ok(staticErrors({ setEnv: { A: 1 } }).length > 0)
+  assert.deepEqual(staticErrors({ setEnv: { GOPRIVATE: 'github.com/x' } }), [])
+  assert.ok(staticErrors({ claudeReadable: ['../x'] }).length > 0)
+  assert.ok(staticErrors({ claudeReadable: ['/x'] }).length > 0)
+  assert.ok(staticErrors({ outerRepos: ['rel'] }).length > 0)
+  const home = tmpHome()
+  writeUser(home, { outerRepos: ['~/.local/share'] })
+  assert.throws(() => loadConfig({ srcDir, home, env: {} }), /outerRepos/)
+})

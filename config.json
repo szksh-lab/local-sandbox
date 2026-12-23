@@ -2,7 +2,7 @@
   "orgs": [
     "example-org"
   ],
-  "tasksDir": "~/repos/src/github.com/example-org/example-repo/tasks",
+  "outerRepos": [],
   "allowedDomains": [
     "api.anthropic.com",
     "*.anthropic.com",

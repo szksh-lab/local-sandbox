@@ -1,0 +1,47 @@
+#!/bin/bash
+# gh inside the sandbox. GH_TOKEN is a marker for the proxy, not a secret:
+# the proxy replaces it with the real token of the marked organization.
+set -eu
+
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+listed() {
+  local want org
+  want=$(lower "$1")
+  IFS=, read -ra orgs <<<"${SBX_ORGS_RESOLVED:-}"
+  for org in "${orgs[@]}"; do
+    if [ "$(lower "$org")" = "$want" ]; then
+      printf '%s' "$org"
+      return 0
+    fi
+  done
+  return 1
+}
+
+owner_of_origin() {
+  local url
+  url=$(git remote get-url origin 2>/dev/null) || return 1
+  case $url in
+  https://github.com/*) url=${url#https://github.com/} ;;
+  git@github.com:*) url=${url#git@github.com:} ;;
+  *) return 1 ;;
+  esac
+  printf '%s' "${url%%/*}"
+}
+
+marker=
+if [ -n "${GHTKN_APP:-}" ]; then
+  if org=$(listed "${GHTKN_APP%%/*}"); then
+    marker="sbx-org-$org"
+  else
+    marker=sbx-org-none
+  fi
+elif owner=$(owner_of_origin) && org=$(listed "$owner"); then
+  marker="sbx-org-$org"
+else
+  marker="sbx-org-${SBX_DEFAULT_ORG:-none}"
+fi
+
+export GH_TOKEN=$marker
+unset GITHUB_TOKEN GH_ENTERPRISE_TOKEN
+exec aqua exec -- gh "$@"

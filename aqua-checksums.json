@@ -1,0 +1,74 @@
+{
+  "checksums": [
+    {
+      "id": "github_release/github.com/suzuki-shunsuke/ghtkn/v0.4.3/ghtkn_darwin_amd64.tar.gz",
+      "checksum": "7F1504E7C6B8A12B944224178A67568EE165DAAE690064797D3CEC7C6740B86B",
+      "algorithm": "sha256"
+    },
+    {
+      "id": "github_release/github.com/suzuki-shunsuke/ghtkn/v0.4.3/ghtkn_darwin_arm64.tar.gz",
+      "checksum": "9ED2F1E9B191D4E5161841D8B7D173A96D217AC5AE79BE100EC5DCD4DDEB5197",
+      "algorithm": "sha256"
+    },
+    {
+      "id": "github_release/github.com/suzuki-shunsuke/ghtkn/v0.4.3/ghtkn_linux_amd64.tar.gz",
+      "checksum": "E451A18622995F9CCA89A149D1D1D54E886C8656E9592ADC512A60A522B18709",
+      "algorithm": "sha256"
+    },
+    {
+      "id": "github_release/github.com/suzuki-shunsuke/ghtkn/v0.4.3/ghtkn_linux_arm64.tar.gz",
+      "checksum": "8D7F539A0A924D7EA9873D180F8F13692252E762EB905959AD1C7B856290A1BB",
+      "algorithm": "sha256"
+    },
+    {
+      "id": "github_release/github.com/suzuki-shunsuke/ghtkn/v0.4.3/ghtkn_windows_amd64.zip",
+      "checksum": "66EC61D78DF6DAEBAEDACCEA03EC4A0DAE82389179B150F9D79B561A92D79420",
+      "algorithm": "sha256"
+    },
+    {
+      "id": "github_release/github.com/suzuki-shunsuke/ghtkn/v0.4.3/ghtkn_windows_arm64.zip",
+      "checksum": "C788755D73005D77AC5BD85854099636B415652D538CB73E3DACE27AA930E0A7",
+      "algorithm": "sha256"
+    },
+    {
+      "id": "http/nodejs.org/dist/v26.15.1/node-v26.15.1-darwin-arm64.tar.gz",
+      "checksum": "61736B6519ADCC3142ABA5A7CFFE0763CD750F96B58A27EA4C95F109D9FE6515",
+      "algorithm": "sha256"
+    },
+    {
+      "id": "http/nodejs.org/dist/v26.15.1/node-v26.15.1-darwin-x64.tar.gz",
+      "checksum": "E03BAED9EBDF74D98987BFF133984D3546458ACE517FE6669C6E995FF0C61A32",
+      "algorithm": "sha256"
+    },
+    {
+      "id": "http/nodejs.org/dist/v26.15.1/node-v26.15.1-linux-arm64.tar.gz",
+      "checksum": "445CBE20F8DD106DABD470C81BCB0F7758684DAC81DC2B68DFFCB8AF6DE927B5",
+      "algorithm": "sha256"
+    },
+    {
+      "id": "http/nodejs.org/dist/v26.15.1/node-v26.15.1-linux-x64.tar.gz",
+      "checksum": "1866B4E5A0116E006CDFFD40C32980429760613406DF18FA5E8900EFD0A662CD",
+      "algorithm": "sha256"
+    },
+    {
+      "id": "http/nodejs.org/dist/v26.15.1/node-v26.15.1-win-x64.zip",
+      "checksum": "D2547F11D5F9B9D227C73AE32CE7C47EA9ACFDF1FE77421268909C5E0C37DE1E",
+      "algorithm": "sha256"
+    },
+    {
+      "id": "http/unofficial-builds.nodejs.org/download/release/v26.15.1/node-v26.15.1-linux-arm64-musl.tar.gz",
+      "checksum": "27D40F7D5B93EFEDD7AF56FC00EE1E4646FF0A33F6593D627C1C3B1EA6BFD28F",
+      "algorithm": "sha256"
+    },
+    {
+      "id": "http/unofficial-builds.nodejs.org/download/release/v26.15.1/node-v26.15.1-linux-x64-musl.tar.gz",
+      "checksum": "EFEE4F064DCA7445B102877948808658147747DB940A8FA0B786C64C543E37A4",
+      "algorithm": "sha256"
+    },
+    {
+      "id": "registries/github_content/github.com/aquaproj/aqua-registry/v4.581.1/registry.yaml",
+      "checksum": "78C9BE2054AEE428D1844DBF87765A7FE0D313E7226ECEB88F958CB7FD98EED8",
+      "algorithm": "sha256"
+    }
+  ]
+}

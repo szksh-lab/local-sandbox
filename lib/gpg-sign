@@ -1,0 +1,42 @@
+#!/usr/bin/perl
+# git's gpg.program inside the sandbox. It sends the payload to the launcher's
+# signing socket and prints the signature. The key never enters the sandbox.
+use strict;
+use warnings;
+use IO::Socket::UNIX;
+use JSON::PP;
+use MIME::Base64;
+
+my $sign = grep { $_ eq '-bsau' } @ARGV;
+if (!$sign) {
+    print STDERR "local-sandbox: verifying signatures is not available in the sandbox\n";
+    exit 1;
+}
+my $path = $ENV{SBX_SIGN_SOCK} or do {
+    print STDERR "local-sandbox: SBX_SIGN_SOCK is not set\n";
+    exit 1;
+};
+
+binmode STDIN;
+my $payload = do { local $/; <STDIN> };
+$payload = '' unless defined $payload;
+
+my $sock = IO::Socket::UNIX->new(Type => SOCK_STREAM(), Peer => $path) or do {
+    print STDERR "local-sandbox: cannot connect to the signing socket: $!\n";
+    exit 1;
+};
+binmode $sock;
+print {$sock} $payload;
+shutdown($sock, 1);
+my $reply = do { local $/; <$sock> };
+close $sock;
+
+my $r = eval { decode_json($reply // '') } or do {
+    print STDERR "local-sandbox: the signing socket returned no answer\n";
+    exit 1;
+};
+binmode STDOUT;
+binmode STDERR;
+print STDOUT decode_base64($r->{stdout}) if defined $r->{stdout};
+print STDERR decode_base64($r->{stderr}) if defined $r->{stderr};
+exit($r->{code} // 1);

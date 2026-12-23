@@ -1,1 +1,248 @@
 # local-sandbox
+
+A wrapper that runs Claude Code (`sclaude`) and any command (`sbx`) inside [srt](https://github.com/anthropic-experimental/sandbox-runtime) (Anthropic's sandbox runtime).
+
+- The launcher's proxy, running outside the sandbox, adds the GitHub token and the credentials of an internal API to requests. For the internal API it adds the headers in `ANTHROPIC_CUSTOM_HEADERS` and the claude.ai OAuth access token in the keychain (`Claude Code-credentials`). No real credential is passed into the sandbox. Claude Code refuses to start without a credential, so only a non-secret placeholder `ANTHROPIC_AUTH_TOKEN=sbx-placeholder` is passed, and the proxy replaces it with the real one
+- The launcher never refreshes the claude.ai token. It only reads the keychain again when the token is about to expire. If it expires while you are not using Claude Code outside the sandbox, start `claude` outside to refresh it
+- Credential files of ghtkn, gh, AWS and others, the records in `~/.claude`, and the keychain files cannot be read from inside the sandbox
+- When the starting terminal is a tty, ioctl is allowed on that terminal only, for Claude Code's screen (srt's `allowPty`). The launcher appends rules to the profile srt generates, denying reads and writes of other terminals (other tabs, for example) and typing into the terminal (TIOCSTI, which could type commands into the outer shell). When you upgrade srt, check that the shape of the profile `lib/profile.mjs` relies on has not changed (if it has, the launcher refuses to start)
+- New terminals (pty) cannot be opened inside the sandbox (`script`, expect, tests using node-pty and so on fail)
+- The sandbox works in its own place for clones and worktrees (the sandbox's repos, `~/.local/share/local-sandbox/repos/github.com/`). It cannot write the outside repos (`~/repos/src/github.com/`). Git outside never reads files the sandbox wrote and never runs in the sandbox's repos (see "The sandbox's repos" below)
+- Processes started in the sandbox may survive `sclaude` / `sbx` (ones detached with `setsid`). Surviving processes can read and write the terminal (they have no network). If you see suspicious output or lost input after exit, close the terminal
+- The sandbox can write only the sandbox's repos, `*/*.md` and `*/task.yaml` under `tasksDir` in `config.json`, and its own directories
+- Commit signing is delegated to the launcher, which signs with your current gpg key. The key never enters the sandbox
+
+## Usage
+
+```sh
+sclaude [claude args...]           # start Claude Code in the sandbox
+sbx <command> [args...]            # run a command in the sandbox (e.g. sbx npm test)
+sclaude -C <dir> [claude args...]  # start in <dir> of the sandbox's repos (the outer shell does not cd)
+sbx -C <dir> <command> [args...]   # likewise (e.g. sbx -C <worktree> git status)
+SBX_ORGS=example-org sclaude       # narrow the organizations to use (the first is the default)
+```
+
+- The command runs in the directory you started from. The exit code is the inner command's
+- `-C <dir>` is accepted only as the first argument. It refuses to start unless `<dir>` really is under the sandbox's repos. Resume a session with `sclaude -C <dir> --resume`
+- It refuses to start if the current directory is under `~/.local/share/local-sandbox/`. Do not `cd` there in an outer shell
+- `-C` works once the sandbox's repos exist. The first time, start once without `-C` from an outside directory
+- If the sandbox replaces `repos/github.com` with a symlink, every start with `-C` is refused. Start once without `-C` from an outside directory, and the launcher recreates it
+- `sclaude` adds `--add-dir <the sandbox's repos>` and a guide to cloning and creating worktrees in the sandbox's repos (`--append-system-prompt-file`) to Claude Code's arguments (not for subcommands). The confirmation of `--add-dir` ("Adding a new directory") shows at every start, because the answer lasts only for the session. To skip it, set `trustSandboxRepos` in `config.json` to true (see the table below). A session started in an outside directory can also edit files in the sandbox's repos
+- The `settings.json` of Claude Code in the sandbox is a copy made from `~/.claude/settings.json` at every start (without the deny rules of "Settings of Claude Code outside" below). Restart after changing it outside. Changes made inside (`/config` and so on) are lost at the next start. It refuses to start if `~/.claude/settings.json` cannot be read as JSON
+- If a token cannot be obtained, run `ghtkn auth <org>/write` outside the sandbox (the next request succeeds without restarting)
+- Your `claude` command is unchanged
+
+### git and gh in the sandbox
+
+- You cannot push to `main` or `master`. Merging through REST, updating refs directly, and committing or deleting files directly are refused too. Merge outside the sandbox
+- You can push only to repositories of the configured organizations (`orgs` in `config.json`). SSH remotes do not work
+- gh uses the token of the owner of origin. Choose another with `GHTKN_APP=<org>/write`
+- Signatures cannot be verified (`git log --show-signature` and so on)
+- aqua's `policy allow` records in the sandbox are replaced with the outside records at every start. In a repository with a local registry, run `aqua policy allow` in the sandbox again after each start
+
+### The sandbox's repos
+
+- They live in `~/.local/share/local-sandbox/repos/github.com/<owner>/<repo>+worktrees/` (the hub is `.bare`, worktrees are next to it). Inside the sandbox, refer to it as `$SBX_REPOS`. Plain clones (`<owner>/<repo>`) are fine too
+- In the sandbox you can clone, `wt switch -c`, `git rebase`, `git push -u`, `gh pr checkout`, use submodules and so on. To create a hub, clone bare into `$SBX_REPOS/<owner>/<repo>+worktrees/.bare`, set `remote.origin.fetch` to `+refs/heads/*:refs/remotes/origin/*` (do not skip it), fetch, and add worktrees next to it. `wt` in the sandbox creates worktrees in the sandbox's repos (`WORKTRUNK_WORKTREE_PATH`)
+- `.claude/`, `.vscode`, `.idea`, hooks and git config can be edited in the sandbox. All sandboxes share the sandbox's repos
+- `sclaude -C <dir>` copies the auto memory of the same repository outside (`~/repos/src/github.com/<owner>/<repo>+worktrees/.bare` or `<owner>/<repo>`)
+- Outside (you, Claude Code outside, editors and tools outside) never runs git in, opens, or `cd`s into the sandbox's repos and the other places the sandbox can write (everything under `~/.local/share/local-sandbox/`, and `/tmp/claude` (`/private/tmp/claude`) itself and below). Git and editors outside would run the git config, hooks, `.claude/` and `.vscode/` settings the sandbox wrote. Nothing enforces this
+  - The zsh prompt outside (Powerlevel10k's gitstatus) and direnv run just by `cd`
+  - Mind tools that inherit the cwd: splits, new tabs and workspaces of terminal multiplexers, session restore, and terminals that follow OSC 7. Processes in the sandbox can report any path as the cwd to the terminal with OSC 7
+  - Do not open paths of the sandbox's repos printed by the sandbox in an outside editor through terminal links (the editor's language server would run there)
+  - When you need git there (to remove a worktree, for example), run it in the sandbox, like `sbx -C <dir> git ...`. For `/tmp/claude` and so on, start a sandbox from an outside directory and `cd` there inside it
+- To see changes made in the sandbox outside, push them to GitHub from the sandbox and read the PR, or fetch them in an outside clone. Do not fetch from the sandbox's repos as a remote
+
+### Settings of Claude Code outside
+
+To tell Claude Code outside the rules above, set these two by hand (the launcher never writes `~/.claude`). Neither is complete (they cannot stop it from ignoring the rules, or commands written in forms the patterns do not match).
+
+Add to `~/.claude/CLAUDE.md`:
+
+```markdown
+Outside the sandbox (no environment variable `SBX_REPOS`), do not run commands (git, builds and tests (`make -C`, `go -C`, `npm --prefix` and so on), editors, `claude` and so on) with their cwd or target under `~/.local/share/local-sandbox/` or in `/tmp/claude` (`/private/tmp/claude`) itself and below, do not `cd` there, and do not inspect files there with LSP tools or write them with Edit or Write (reading is fine). Passing the sandbox's repos (under `~/.local/share/local-sandbox/repos/github.com/`) to `sclaude -C` and `sbx -C` is fine. When git or the like is needed there, run it in the sandbox, like `sbx -C <dir> git ...`. Elsewhere, start a sandbox from an outside directory and `cd` there inside it. This does not apply inside the sandbox (where `SBX_REPOS` is set).
+```
+
+Add these patterns to `permissions.deny` in `~/.claude/settings.json` (replace `<user>` with your user name). For each command, write the `~/`, `$HOME/` and absolute forms, and `/tmp/claude` (`/private/tmp/claude`) itself and below. Do not write a prefix like `/tmp/claude*`: it would match `/tmp/claude-<uid>`, the temporary directory of Claude Code outside. They are confirmed to be denied inside compound commands too (`echo x && git -C ...`).
+
+```json
+{
+  "permissions": {
+    "deny": [
+      "Bash(cd ~/.local/share/local-sandbox*)",
+      "Bash(cd $HOME/.local/share/local-sandbox*)",
+      "Bash(cd /Users/<user>/.local/share/local-sandbox*)",
+      "Bash(cd /tmp/claude)",
+      "Bash(cd /tmp/claude *)",
+      "Bash(cd /tmp/claude/*)",
+      "Bash(cd /private/tmp/claude)",
+      "Bash(cd /private/tmp/claude *)",
+      "Bash(cd /private/tmp/claude/*)",
+      "Bash(git -C ~/.local/share/local-sandbox*)",
+      "Bash(git -C $HOME/.local/share/local-sandbox*)",
+      "Bash(git -C /Users/<user>/.local/share/local-sandbox*)",
+      "Bash(git -C /tmp/claude)",
+      "Bash(git -C /tmp/claude *)",
+      "Bash(git -C /tmp/claude/*)",
+      "Bash(git -C /private/tmp/claude)",
+      "Bash(git -C /private/tmp/claude *)",
+      "Bash(git -C /private/tmp/claude/*)",
+      "Bash(git --git-dir=~/.local/share/local-sandbox*)",
+      "Bash(git --git-dir=$HOME/.local/share/local-sandbox*)",
+      "Bash(git --git-dir=/Users/<user>/.local/share/local-sandbox*)",
+      "Bash(git --git-dir=/tmp/claude)",
+      "Bash(git --git-dir=/tmp/claude *)",
+      "Bash(git --git-dir=/tmp/claude/*)",
+      "Bash(git --git-dir=/private/tmp/claude)",
+      "Bash(git --git-dir=/private/tmp/claude *)",
+      "Bash(git --git-dir=/private/tmp/claude/*)",
+      "Bash(git --git-dir ~/.local/share/local-sandbox*)",
+      "Bash(git --git-dir $HOME/.local/share/local-sandbox*)",
+      "Bash(git --git-dir /Users/<user>/.local/share/local-sandbox*)",
+      "Bash(git --git-dir /tmp/claude)",
+      "Bash(git --git-dir /tmp/claude *)",
+      "Bash(git --git-dir /tmp/claude/*)",
+      "Bash(git --git-dir /private/tmp/claude)",
+      "Bash(git --git-dir /private/tmp/claude *)",
+      "Bash(git --git-dir /private/tmp/claude/*)",
+      "Bash(git --work-tree=~/.local/share/local-sandbox*)",
+      "Bash(git --work-tree=$HOME/.local/share/local-sandbox*)",
+      "Bash(git --work-tree=/Users/<user>/.local/share/local-sandbox*)",
+      "Bash(git --work-tree=/tmp/claude)",
+      "Bash(git --work-tree=/tmp/claude *)",
+      "Bash(git --work-tree=/tmp/claude/*)",
+      "Bash(git --work-tree=/private/tmp/claude)",
+      "Bash(git --work-tree=/private/tmp/claude *)",
+      "Bash(git --work-tree=/private/tmp/claude/*)",
+      "Bash(git --work-tree ~/.local/share/local-sandbox*)",
+      "Bash(git --work-tree $HOME/.local/share/local-sandbox*)",
+      "Bash(git --work-tree /Users/<user>/.local/share/local-sandbox*)",
+      "Bash(git --work-tree /tmp/claude)",
+      "Bash(git --work-tree /tmp/claude *)",
+      "Bash(git --work-tree /tmp/claude/*)",
+      "Bash(git --work-tree /private/tmp/claude)",
+      "Bash(git --work-tree /private/tmp/claude *)",
+      "Bash(git --work-tree /private/tmp/claude/*)",
+      "Bash(make -C ~/.local/share/local-sandbox*)",
+      "Bash(make -C $HOME/.local/share/local-sandbox*)",
+      "Bash(make -C /Users/<user>/.local/share/local-sandbox*)",
+      "Bash(make -C /tmp/claude)",
+      "Bash(make -C /tmp/claude *)",
+      "Bash(make -C /tmp/claude/*)",
+      "Bash(make -C /private/tmp/claude)",
+      "Bash(make -C /private/tmp/claude *)",
+      "Bash(make -C /private/tmp/claude/*)",
+      "Bash(go -C ~/.local/share/local-sandbox*)",
+      "Bash(go -C $HOME/.local/share/local-sandbox*)",
+      "Bash(go -C /Users/<user>/.local/share/local-sandbox*)",
+      "Bash(go -C /tmp/claude)",
+      "Bash(go -C /tmp/claude *)",
+      "Bash(go -C /tmp/claude/*)",
+      "Bash(go -C /private/tmp/claude)",
+      "Bash(go -C /private/tmp/claude *)",
+      "Bash(go -C /private/tmp/claude/*)",
+      "Bash(npm --prefix ~/.local/share/local-sandbox*)",
+      "Bash(npm --prefix $HOME/.local/share/local-sandbox*)",
+      "Bash(npm --prefix /Users/<user>/.local/share/local-sandbox*)",
+      "Bash(npm --prefix /tmp/claude)",
+      "Bash(npm --prefix /tmp/claude *)",
+      "Bash(npm --prefix /tmp/claude/*)",
+      "Bash(npm --prefix /private/tmp/claude)",
+      "Bash(npm --prefix /private/tmp/claude *)",
+      "Bash(npm --prefix /private/tmp/claude/*)",
+      "Edit(~/.local/share/local-sandbox/**)",
+      "Edit(//tmp/claude/**)",
+      "Edit(//private/tmp/claude/**)",
+      "Write(~/.local/share/local-sandbox/**)",
+      "Write(//tmp/claude/**)",
+      "Write(//private/tmp/claude/**)"
+    ]
+  }
+}
+```
+
+Entries containing `.local/share/local-sandbox`, and entries where `/tmp/claude` is followed by `/`, a space, `)`, `*`, `:`, `"`, `'` or the end of the string, are removed from the `settings.json` of Claude Code in the sandbox.
+
+### What you do outside the sandbox
+
+- Creating new directories under `tasksDir`
+- docker, terminal multiplexers and so on
+- `ghtkn auth`, `gh auth`, pushing to organizations not configured, merging PRs
+- Editing `.claude/` (skills and so on), `.vscode` and `.idea` of the outside repos
+
+## Install and update
+
+The launcher runs from an approved copy extracted into `~/.local/state/local-sandbox/installed/`, which the sandbox cannot write. Pulling the clone does not change the running version until you approve it with `sbx-approve`. Do not run `npm ci` or `bin/sclaude` directly in the clone (unapproved code would run outside the sandbox).
+
+### First install (bootstrap)
+
+Before ever starting the sandbox, run `sbx-approve` taken out of the clone.
+
+```sh
+repo=~/repos/src/github.com/szksh-lab/local-sandbox
+boot=$(mktemp -d)
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 \
+  git -C "$repo" archive HEAD:local-sandbox | tar -x -C "$boot"
+bash "$boot/bin/sbx-approve"   # read the whole diff and approve with y
+rm -rf "$boot"
+ln -s ~/.local/state/local-sandbox/current/bin/sclaude ~/.local/bin/sclaude
+ln -s ~/.local/state/local-sandbox/current/bin/sbx ~/.local/bin/sbx
+ln -s ~/.local/state/local-sandbox/current/bin/sbx-approve ~/.local/bin/sbx-approve
+```
+
+### Update
+
+```sh
+git -C ~/repos/src/github.com/szksh-lab/local-sandbox pull
+sbx-approve                                    # read the diff against the previous version and approve with y
+sbx-approve --repo <outside clone> <commit>    # to approve a commit before it is merged
+```
+
+- The diff compares the extracted files with the previous version, not the git objects of the source
+- Approval is refused if there are: symlinks, submodules, `.gitattributes`, `.npmrc`, files with control characters or Unicode bidirectional control characters, dependencies not from `registry.npmjs.org` or without integrity
+- `--repo` takes only a plain clone in the outside repos (`~/repos/src/github.com/<owner>/<repo>`) or a worktree of a `+worktrees` hub. The sandbox's repos are refused (before running git). To approve changes made in the sandbox, push them from the sandbox, fetch them into an outside clone, and run `sbx-approve --repo <outside clone> <commit>`
+- If `current` is lost, run `bin/sbx-approve` of a previous version left in `~/.local/state/local-sandbox/installed/`. If `installed/` is gone too and you have used the sandbox before, bootstrap only after confirming that the commit you extract was reviewed in a PR and merged
+
+## Configuration (`config.json`)
+
+| key | meaning |
+|-----|---------|
+| `orgs` | Organizations you can use. Tokens come from the ghtkn App `<org>/write`. The first is the default |
+| `allowedDomains` | Destinations allowed to connect to |
+| `writeAllow` | (host, path) pairs where methods other than GET and HEAD are allowed, besides GitHub and the internal API. With `keepAuthorization`, the sandbox's `Authorization` is kept (for HTTP MCP servers authenticated with OAuth) |
+| `denyRead` | Paths that cannot be read from inside the sandbox |
+| `claudeReadable` | What Claude Code in the sandbox can read under `~/.claude`. `plugins/data` (where plugins may store tokens) is not included |
+| `claudeJsonKeys` | Keys of `~/.claude.json` copied for the sandbox. From `mcpServers`, `headers`, `headersHelper`, and `env` entries whose names look like tokens or secrets are removed |
+| `trustSandboxRepos` | If true, the sandbox's repos are trusted in the settings of Claude Code in the sandbox, and the confirmation of `--add-dir` of `sclaude` is not shown (default false). Claude Code passes the trust of a parent directory down, so every repository cloned in the sandbox opens without the trust confirmation, and its hooks, MCP servers and skills run in the sandbox without confirmation and can use the GitHub token the sandbox can use (added by the proxy). No code runs outside. If you set it to true, look at `.claude/` and `.mcp.json` before opening an untrusted repository (someone else's PR, for example) |
+| `tasksDir` | A directory whose `*/*.md` and `*/task.yaml` the sandbox can write |
+| `env`, `claudeEnv` | Environment variables passed into the sandbox (`claudeEnv` only for `sclaude`). They also reach the bash that runs srt's command outside the sandbox, so names that change its behaviour are refused (a start error): names not in the form of a plain variable name (exported functions such as `BASH_FUNC_env%%`), names starting with `BASH`, `ENV`, `SHELLOPTS`, `PS4`, `POSIXLY_CORRECT`, `CDPATH`, `GLOBIGNORE`, `IFS` |
+
+## Locations
+
+| path | contents | from the sandbox |
+|------|----------|------------------|
+| `~/.local/state/local-sandbox/installed/`, `current` | approved launchers | readable, not writable |
+| `~/.local/state/local-sandbox/` (zdotdir, gh, npmrc, corp-ca.pem, the signing socket) | settings the launcher writes | readable, not writable |
+| `~/.local/state/local-sandbox/log/` | the launcher's log | not readable |
+| `~/.local/share/local-sandbox/claude/` | the config directory of Claude Code in the sandbox (`CLAUDE_CONFIG_DIR`) | writable |
+| `~/.local/share/local-sandbox/tmp/`, `cache/` | `TMPDIR` and Claude Code's temporary directory (`CLAUDE_CODE_TMPDIR`), caches of Go, npm and aqua | writable |
+| `~/.local/share/local-sandbox/repos/github.com/` | the sandbox's repos (`SBX_REPOS`) | writable |
+| `~/repos/src/github.com/` | the outside repos | readable, not writable (except `*/*.md` and `*/task.yaml` under `tasksDir`) |
+
+## MCP servers
+
+- For HTTP MCP servers authenticated with OAuth, add them to `writeAllow` with `keepAuthorization` to keep `Authorization`. OAuth is done again inside the sandbox. That token is readable by code in the sandbox
+- The OAuth redirect is received only on one port, `mcpOAuthCallbackPort` in `config.json` (default 47391, `MCP_OAUTH_CALLBACK_PORT`). It is the only port the sandbox can listen on, and other services on localhost cannot be reached. Seatbelt's `localhost` matches every address, so this port may be reachable from the LAN (it listens only during authentication). If two `sclaude` authenticate at once, the later one fails to take the port
+
+## Remaining risks
+
+The main ones:
+
+- Code in the sandbox can operate GitHub within the App's permissions with the token the proxy adds. GraphQL writes (`mergePullRequest`, `createCommitOnBranch` and so on) cannot be narrowed by path, so it can merge or commit to the default branch too (use branch protection)
+- Commits made in the sandbox are signed with your gpg key too. Review PRs before merging
+- If people or tools outside the sandbox (git, editors, Claude Code outside, the shell prompt) read and run the contents of the sandbox's repos (git config and hooks, `.claude/`, `.vscode`, Makefile, `aqua.yaml`, package scripts and so on), code runs there. "Settings of Claude Code outside" tells Claude Code outside, but cannot block everything
+- If you open a sandbox's session with `claude --resume` outside and its cwd is in the sandbox's repos, Claude Code outside may run the hooks in `.claude/settings.json` the sandbox wrote
+- Changes the sandbox pushed to GitHub run code when you pull or check them out and run them outside. Review PRs before merging
+- All sandboxes are treated as one trust domain. They share and can write the sandbox's repos, the config directory of Claude Code in the sandbox, and the package caches (`~/.local/share/local-sandbox/`), so what one sandbox planted runs in other sandboxes and later sessions. Only the boundary between the sandboxes and the outside is protected
+  - Therefore `SBX_ORGS` is not a boundary. What a narrowed sandbox planted can be run by a sandbox that is not narrowed. Use it to reduce mistakes
+  - Separate them per sandbox when you want different permissions per sandbox as a boundary; then not only the caches but also the worktrees and config directories must be separated

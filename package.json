@@ -1,0 +1,9 @@
+{
+  "name": "local-sandbox",
+  "private": true,
+  "type": "module",
+  "description": "Run Claude Code and commands in an srt sandbox with credentials added by the proxy",
+  "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.84"
+  }
+}

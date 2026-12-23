@@ -1,0 +1,5 @@
+#!/bin/bash
+# Run a command in the sandbox: sbx [-C <dir>] <command> [args...]
+set -euo pipefail
+self=$(/bin/realpath "${BASH_SOURCE[0]}")
+exec /bin/bash "$(dirname "$(dirname "$self")")/lib/start.sh" exec "$@"

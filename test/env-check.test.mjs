@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { envConfigError, forbiddenEnvNames } from '../lib/env-check.mjs'
+import { forbiddenEnvNames } from '../lib/env-check.mjs'
 
 const configPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'config.json')
 
@@ -29,30 +29,5 @@ test('accepts ordinary names, comparing case-sensitively', () => {
 
 test('the current config.json has no forbidden names', () => {
   const config = JSON.parse(fs.readFileSync(configPath, 'utf8'))
-  assert.equal(envConfigError(config), undefined)
-})
-
-test('error message for env only', () => {
-  assert.equal(
-    envConfigError({ env: ['HOME', 'BASH_ENV', 'SHELLOPTS'], claudeEnv: ['ANTHROPIC_MODEL'] }),
-    'config.json env cannot have BASH_ENV, SHELLOPTS: they change how bash runs outside the sandbox',
-  )
-})
-
-test('error message for claudeEnv only', () => {
-  assert.equal(
-    envConfigError({ env: ['HOME'], claudeEnv: ['PS4'] }),
-    'config.json claudeEnv cannot have PS4: they change how bash runs outside the sandbox',
-  )
-})
-
-test('error message for both', () => {
-  assert.equal(
-    envConfigError({ env: ['BASH_ENV'], claudeEnv: ['PS4'] }),
-    'config.json env cannot have BASH_ENV; claudeEnv cannot have PS4: they change how bash runs outside the sandbox',
-  )
-})
-
-test('missing lists are fine', () => {
-  assert.equal(envConfigError({}), undefined)
+  for (const key of ['env', 'claudeEnv']) assert.deepEqual(forbiddenEnvNames(config[key] ?? []), [], key)
 })

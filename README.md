@@ -182,7 +182,7 @@ Before ever starting the sandbox, run `sbx-approve` taken out of the clone.
 repo=~/repos/src/github.com/szksh-lab/local-sandbox
 boot=$(mktemp -d)
 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 \
-  git -C "$repo" archive HEAD:local-sandbox | tar -x -C "$boot"
+  git -C "$repo" archive HEAD | tar -x -C "$boot"
 bash "$boot/bin/sbx-approve"   # read the whole diff and approve with y
 rm -rf "$boot"
 ln -s ~/.local/state/local-sandbox/current/bin/sclaude ~/.local/bin/sclaude

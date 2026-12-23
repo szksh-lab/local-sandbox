@@ -1,9 +1,9 @@
 #!/bin/bash
-# Approve a version of local-sandbox/ and install it (outside the sandbox).
+# Approve a version of local-sandbox and install it (outside the sandbox).
 #
 #   sbx-approve [--repo <path>] [<commit>]
 #
-# It extracts the local-sandbox tree of <commit> (default HEAD) of <path>
+# It extracts the tree of <commit> (default HEAD) of <path>
 # (default the plain clone of szksh-lab/local-sandbox) into a directory the sandbox
 # cannot write, shows the diff against the installed version, and, if you
 # approve, installs it and points ~/.local/state/local-sandbox/current at it.
@@ -92,9 +92,8 @@ if [ "$git_dir" != "$common_dir" ]; then
 fi
 
 # 2. The tree to approve.
-tree=$(g rev-parse --verify --end-of-options "${commit}^{commit}:local-sandbox") ||
-  die "no local-sandbox in $commit"
-[ "$(g cat-file -t "$tree")" = tree ] || die "local-sandbox in $commit is not a directory"
+tree=$(g rev-parse --verify --end-of-options "${commit}^{commit}^{tree}") ||
+  die "no tree in $commit"
 
 # 3. Refuse entries that can hide or change what you see.
 while IFS= read -r -d '' entry; do

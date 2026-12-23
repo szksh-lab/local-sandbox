@@ -2,6 +2,52 @@
 
 A wrapper that runs Claude Code (`sclaude`) and any command (`sbx`) inside [srt](https://github.com/anthropic-experimental/sandbox-runtime) (Anthropic's sandbox runtime).
 
+## Why not srt alone
+
+srt provides the means of confinement: the Seatbelt profile, the network proxy, TLS termination, rules on requests, `filterRequest`, and `credentials`. It does not decide what to confine and what to allow, or whether day-to-day development still works inside. local-sandbox uses srt as a library and builds one configuration for running Claude Code and development commands without giving them any credential.
+
+What local-sandbox adds, and why srt's settings alone are not enough:
+
+| | What local-sandbox does | Why srt alone is not enough |
+|---|---|---|
+| Credentials | The proxy outside the sandbox adds the GitHub token and API credentials to requests. Nothing real is passed into the sandbox | srt's `credentials` masking puts a sentinel in the sandbox and replaces it on egress, including in request bodies, so an API that echoes the body gives the real value back. Obtaining the token (from a CLI, the keychain) is outside srt too |
+| GitHub writes | Pushes only to configured organizations; refuses pushes to `main` / `master`, merges through REST, and direct ref and content updates | srt's request rules match hosts and paths; they do not read which refs a git push updates |
+| Claude Code | A separate `CLAUDE_CONFIG_DIR` with only what is needed copied from `~/.claude`; credentials removed from `mcpServers`; one port opened for the MCP OAuth redirect | `~/.claude` holds session records and plugin tokens that must not be readable, but Claude Code does not work without some of it |
+| git | Commit signing is delegated to the launcher, so the key never enters the sandbox. The sandbox works in its own repos, which git outside never touches | Keys and the safety of git outside are out of srt's scope |
+| Terminal | Rules appended to srt's profile deny other terminals and TIOCSTI | srt's `allowPty` does not distinguish terminals |
+| Hardening outside | The bash and git run outside get a fixed PATH and environment | Part of srt's wrapped command runs in a shell outside the sandbox |
+
+### What it protects
+
+Against code in the sandbox (the agent, install scripts of dependencies, builds and tests):
+
+1. Reading credentials: the GitHub token, API credentials, the claude.ai token, the signing key, and credential files
+2. Sending data to destinations not allowed
+3. Writing outside the sandbox (the outside repos, the records in `~/.claude`, shell settings and so on), except the files you allow under `tasksDir`
+4. On GitHub, pushing to `main` / `master`, merging through REST, and updating refs and contents directly (GraphQL is left to branch protection)
+
+### What it does not protect
+
+- Sandboxes from each other: all sandboxes are one trust domain
+- Operations on GitHub within the permissions of the token the proxy adds
+- Code the sandbox pushed, or the contents of the sandbox's repos, when run outside
+- Claude Code outside following the rules in "Settings of Claude Code outside"
+- Pushes to protected branches other than `main` / `master` (use branch protection)
+
+See "Remaining risks" for details.
+
+### What it leaves to you
+
+- Obtaining credentials: logging in to the tools that issue tokens (`ghtkn auth` and so on). local-sandbox only runs them outside the sandbox and adds the values in the proxy. Where those tools store tokens must be in `denyRead`
+- Fitting your organization: internal API headers, a corporate CA, and the destinations to allow are configuration
+- Installing tools: node, claude, gh, git and so on
+- Installing and updating local-sandbox itself in a place the sandbox cannot write, and deciding which version to trust. `sbx-approve` (see "Install and update") is one way to do it
+- Work outside the sandbox: cloning into the outside repos, merging, docker and so on
+- Linux and Windows (macOS only)
+- Signing other than gpg (`gpg.format=ssh` and so on)
+
+## Overview
+
 - The launcher's proxy, running outside the sandbox, adds the GitHub token and the credentials of an internal API to requests. For the internal API it adds the headers in `ANTHROPIC_CUSTOM_HEADERS` and the claude.ai OAuth access token in the keychain (`Claude Code-credentials`). No real credential is passed into the sandbox. Claude Code refuses to start without a credential, so only a non-secret placeholder `ANTHROPIC_AUTH_TOKEN=sbx-placeholder` is passed, and the proxy replaces it with the real one
 - The launcher never refreshes the claude.ai token. It only reads the keychain again when the token is about to expire. If it expires while you are not using Claude Code outside the sandbox, start `claude` outside to refresh it
 - Credential files of ghtkn, gh, AWS and others, the records in `~/.claude`, and the keychain files cannot be read from inside the sandbox

@@ -84,7 +84,7 @@ SBX_ORGS=example-org sclaude       # narrow the organizations to use (the first 
 - You can push only to repositories of the configured organizations (`github.orgs` in the config). SSH remotes do not work
 - gh uses the token of the owner of origin. Choose another with `SBX_GH_ORG=<org>` (`GHTKN_APP=<org>/write` works too)
 - Signatures cannot be verified (`git log --show-signature` and so on)
-- If you use aqua, its `policy allow` records in the sandbox are replaced with the outside records at every start. In a repository with a local registry, run `aqua policy allow` in the sandbox again after each start
+- If you use aqua, `aqua policy allow` in the sandbox works only for policy files in the sandbox's repos, and the records stay across starts. The records of the outside are copied at every start: allow (or deny) other policy files, such as those in the outside repos, outside the sandbox
 
 ### The sandbox's repos
 
@@ -360,7 +360,7 @@ The launcher never refreshes the claude.ai token; it reads the keychain again wh
 
 - `node` (for the launcher) is found in PATH without `~/.local/share/local-sandbox/` and `/tmp/claude`. If you use aqua, its proxy picks the version in the approved `aqua.yaml`
 - `claude` is found by the launcher (or `claudePath`); `gh` in the sandbox is found in the sandbox's PATH (`~/.local/bin` is not in it)
-- aqua is optional. If its root directory exists, the sandbox gets its own `AQUA_ROOT_DIR` and a copy of the `policy allow` records
+- aqua is optional. If its root directory exists, the sandbox gets its own `AQUA_ROOT_DIR` (`~/.local/share/local-sandbox/aqua/`) and a copy of the outside `policy allow` records. Its `policies` is a symlink to `~/.local/share/local-sandbox/aqua-policies/`, which the launcher writes at every start, keeping the records of the sandbox's repos. Older versions used `~/.local/share/local-sandbox/cache/aqua/`: it is moved at the first start, and can be removed if an older version made it again
 - `sbx-approve` uses aqua (`aqua exec -- npm ci`)
 
 ## Locations
@@ -371,7 +371,9 @@ The launcher never refreshes the claude.ai token; it reads the keychain again wh
 | `~/.local/state/local-sandbox/` (zdotdir, gh, npmrc, corp-ca.pem (`caCerts`), the signing socket) | settings the launcher writes | readable, not writable |
 | `~/.local/state/local-sandbox/log/` | the launcher's log | not readable |
 | `~/.local/share/local-sandbox/claude/` | the config directory of Claude Code in the sandbox (`CLAUDE_CONFIG_DIR`) | writable |
-| `~/.local/share/local-sandbox/tmp/`, `cache/` | `TMPDIR` and Claude Code's temporary directory (`CLAUDE_CODE_TMPDIR`), caches of Go, npm and aqua (if used) | writable |
+| `~/.local/share/local-sandbox/tmp/`, `cache/` | `TMPDIR` and Claude Code's temporary directory (`CLAUDE_CODE_TMPDIR`), caches of Go and npm | writable |
+| `~/.local/share/local-sandbox/aqua/` | the sandbox's `AQUA_ROOT_DIR` (if aqua is used) | writable (not the directory itself) |
+| `~/.local/share/local-sandbox/aqua-policies/` | aqua's `policy allow` records (if aqua is used) | writable only under the path of the sandbox's repos |
 | `~/.local/share/local-sandbox/repos/github.com/` | the sandbox's repos (`SBX_REPOS`) | writable |
 | `~/repos/src/github.com/` and so on | the outside repos | readable, not writable (except `extraWrite`) |
 

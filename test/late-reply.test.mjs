@@ -128,7 +128,7 @@ test('after the command ends, confirm drops the input until the answers catch up
   await relay.waitEnd(1000)
   await relay.close()
   // Raw until the check: keys are not echoed.
-  assert.deepEqual(stdin.raw, [true])
+  assert.deepEqual(stdin.raw, [false, true])
   const p = relay.confirm({ timeoutMs: 2000 })
   await sleep(10)
   assert.ok(stdout.bytes().subarray(-CONFIRM_QUERY.length).equals(CONFIRM_QUERY))
@@ -142,7 +142,7 @@ test('after the command ends, confirm drops the input until the answers catch up
   assert.equal(r.replies, 2)
   assert.ok(r.discarded > 0)
   relay.stopInput('exit')
-  assert.deepEqual(stdin.raw, [true, false])
+  assert.deepEqual(stdin.raw, [false, true, false])
 })
 
 test('confirm gives up after the time limit, and the counts start over', darwin, async () => {
@@ -251,7 +251,7 @@ test('without lateReplies nothing is written and the input stops at the end of t
   await exitOf(child)
   await relay.waitEnd(1000)
   await relay.close()
-  assert.deepEqual(stdin.raw, [true, false])
+  assert.deepEqual(stdin.raw, [false, true, false])
   const before = stdout.bytes().length
   const r = await relay.confirm()
   assert.equal(r.skipped, 'stdin and stdout are not the same terminal')

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { appendProfileRules, markerRules, oauthCallbackRules, restrictTtys } from '../lib/profile.mjs'
+import { appendProfileRules, markerRules, oauthCallbackRules, ptyRules, ttyRules } from '../lib/profile.mjs'
+
+const restrictTtys = (wrapped, tty) => appendProfileRules(wrapped, ttyRules(tty), { pty: true })
 
 const profile = '(version 1)\n(deny default)\n(allow pseudo-tty)\n(allow file-ioctl (regex #"^/dev/ttys"))'
 const cmd = (p) => `env A=1 /usr/bin/sandbox-exec -p '${p}' bash -c 'echo hi'`
@@ -80,4 +82,14 @@ test('markerRules refuses unexpected paths and names', () => {
   assert.throws(() => markerRules('/m', 'local-sandbox'))
   assert.throws(() => markerRules('/m', `${'a'.repeat(39)}-20261224081240`))
   assert.throws(() => markerRules('/m', `${copy}"`))
+})
+
+test('pty rules deny opening the pty by its path, and other terminals', () => {
+  const r = ptyRules('/dev/ttys012').join('\n')
+  assert.match(r, /\(require-not \(literal "\/dev\/ttys012"\)\)/)
+  assert.match(r, /\(deny file-read-data file-write\* \(literal "\/dev\/ttys012"\)\)/)
+  assert.match(r, /ioctl-command TIOCSTI/)
+  // The deny of the pty's path comes after the rule that leaves it out.
+  assert.ok(r.indexOf('(deny file-read-data file-write*') > r.indexOf('require-not'))
+  assert.throws(() => ptyRules('/dev/ttys0"x'))
 })

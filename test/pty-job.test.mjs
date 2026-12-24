@@ -261,8 +261,9 @@ test('the launcher does not stop if the command continues while draining after a
   send('cont')
   await sleep(300)
   assert.equal(stops(), 0)
-  // The command runs: no SIGCONT, and the input is relayed again once.
-  assert.deepEqual(kills, [])
+  // The command runs: the rest of its group is continued once, and the input
+  // is relayed again once.
+  assert.deepEqual(kills, [[-610, 'SIGCONT']])
   assert.deepEqual(
     relay.calls.filter((c) => c === 'resume'),
     ['resume'],
@@ -780,10 +781,92 @@ test('a continue told while checking: the launcher does not stop', async () => {
   await sleep(150)
   assert.equal(t.stops(), 0)
   assert.equal(t.relay.calls.at(-1), 'resume')
-  // The command runs: nothing continues it.
-  assert.deepEqual(t.kills, [])
+  // The command runs: the rest of its group is continued, as fg would.
+  assert.deepEqual(t.kills, [[-624, 'SIGCONT']])
   t.events.end()
   await t.closed
+})
+
+// A continue told while preparing to stop may be of the leader alone (kill
+// -CONT <pid> after Ctrl-Z stopped the group): the rest of the group is
+// continued once the launcher decides not to stop.
+test('a continue told while draining continues the group of the command', async () => {
+  const { relay, kills, stops, send, events, closed } = setup({ drainMs: 100 })
+  send('pid 632')
+  send(`stop ${SIGTSTP}`)
+  await sleep(20)
+  send('cont')
+  await sleep(20)
+  // Not yet: the drain decides.
+  assert.deepEqual(kills, [])
+  await sleep(150)
+  assert.equal(stops(), 0)
+  assert.deepEqual(kills, [[-632, 'SIGCONT']])
+  assert.equal(relay.calls.at(-1), 'resume')
+  events.end()
+  await closed
+})
+
+test('a continue told during the check of the terminal continues the group of the command', async () => {
+  const { relay, kills, stops, send, events, closed } = setup({ late: true })
+  send('pid 633')
+  send(`stop ${SIGTSTP}`)
+  await sleep(30)
+  assert.equal(relay.calls.at(-1), 'confirm')
+  send('cont')
+  await sleep(30)
+  assert.equal(stops(), 0)
+  assert.deepEqual(kills, [[-633, 'SIGCONT']])
+  assert.deepEqual(relay.calls.slice(-2), ['resume', 'release'])
+  events.end()
+  await closed
+})
+
+test('two continues told while preparing to stop continue the group once', async () => {
+  const { kills, stops, send, events, closed } = setup({ drainMs: 100 })
+  send('pid 634')
+  send(`stop ${SIGTSTP}`)
+  await sleep(20)
+  send('cont')
+  send('cont')
+  await sleep(150)
+  assert.equal(stops(), 0)
+  assert.deepEqual(kills, [[-634, 'SIGCONT']])
+  events.end()
+  await closed
+})
+
+test('a signal after a continue told while preparing to stop: SIGCONT once', async () => {
+  const { kills, stops, job, send, events, closed } = setup({ drainMs: 100 })
+  send('pid 635')
+  send(`stop ${SIGTSTP}`)
+  await sleep(20)
+  send('cont')
+  await sleep(10)
+  job.signal('SIGINT')
+  await sleep(150)
+  assert.equal(stops(), 0)
+  // The signal continued the group already.
+  assert.deepEqual(kills, [
+    [-635, 'SIGINT'],
+    [-635, 'SIGCONT'],
+  ])
+  events.end()
+  await closed
+})
+
+test('a continue told after the command ended continues nothing', async () => {
+  const { kills, stops, job, send, events, closed } = setup({ drainMs: 100 })
+  send('pid 636')
+  send(`stop ${SIGTSTP}`)
+  await sleep(20)
+  job.end()
+  send('cont')
+  await sleep(150)
+  assert.equal(stops(), 0)
+  assert.deepEqual(kills, [])
+  events.end()
+  await closed
 })
 
 test('a stop told while checking: the later stop decides', async () => {

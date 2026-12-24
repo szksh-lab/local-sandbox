@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { extraWriteRules, loadConfig, mergeConfig, placesOf, resolveExtraWrite, scanExtraWrite, staticErrors, targetsOverlap, userConfigPath, writableRoots } from '../lib/config.mjs'
+import { extraWriteRules, loadConfig, mergeConfig, oauthCallbackPort, placesOf, resolveExtraWrite, scanExtraWrite, staticErrors, targetsOverlap, userConfigPath, writableRoots } from '../lib/config.mjs'
 import { ReplacedError } from '../lib/replace.mjs'
 
 const srcDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -466,4 +466,25 @@ test('mcpOAuth is appended, and its store is in the default denyRead', () => {
   const { config } = loadConfig({ srcDir, home, env: {} })
   assert.deepEqual(config.mcpOAuth, [{ url: 'https://a.example/mcp' }])
   assert.ok(config.denyRead.includes('~/.local/state/local-sandbox/mcp-oauth'))
+})
+
+test('the OAuth callback port is opened only when a writeAllow entry has keepAuthorization', () => {
+  const keep = { host: 'mcp.example.com', path: '/', keepAuthorization: true }
+  const loaded = (user) => {
+    const home = tmpHome()
+    writeUser(home, user)
+    return oauthCallbackPort(loadConfig({ srcDir, home, env: {} }).config)
+  }
+  assert.equal(loaded({}), null)
+  assert.equal(loaded({ mcpOAuth: [{ url: 'https://a.example/mcp' }] }), null)
+  assert.equal(loaded({ writeAllow: [keep] }), 47391)
+  assert.equal(loaded({ writeAllow: [keep], mcpOAuthCallbackPort: 50000 }), 50000)
+  assert.equal(loaded({ writeAllow: [keep], mcpOAuthCallbackPort: null }), null)
+  assert.equal(loaded({ writeAllow: [{ host: 'mcp.example.com', path: '/' }], mcpOAuthCallbackPort: 50000 }), null)
+  // The same truthiness as the proxy's check of keepAuthorization.
+  for (const v of [false, 0, '', null]) {
+    assert.equal(oauthCallbackPort({ mcpOAuthCallbackPort: 47391, writeAllow: [{ host: 'a', path: '/', keepAuthorization: v }] }), null, String(v))
+  }
+  assert.equal(oauthCallbackPort({ mcpOAuthCallbackPort: 47391, writeAllow: [{ host: 'a', path: '/' }, keep] }), 47391)
+  assert.equal(oauthCallbackPort({ mcpOAuthCallbackPort: 47391 }), null)
 })

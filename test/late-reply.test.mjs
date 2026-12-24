@@ -687,3 +687,25 @@ test('suspend() after the answer to an aborted check came gives nothing up', pty
   assert.equal((await q).result, 'answered')
   await end(child, relay)
 })
+
+test('suspend() after the deadline of an aborted check, without resume(), gives its answer up', pty, async () => {
+  const { stdin, stdout, relay, child, term, logs } = run(ECHO)
+  relay.start()
+  await echoReady(stdin, stdout)
+  assert.equal(relay.discard(), true)
+  const ac = new AbortController()
+  const p = relay.confirm({ timeoutMs: 100, signal: ac.signal })
+  while (!stdout.bytes().includes(CONFIRM_QUERY)) await sleep(1)
+  ac.abort()
+  await p
+  // Past the deadline before the launcher went to the background.
+  await sleep(200)
+  term.foreground = false
+  relay.suspend()
+  const { q } = await backAndStopAgain(stdin, stdout, relay, term)
+  await sleep(10)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await q).result, 'answered')
+  assert.equal(waitLog(logs, GIVE_UP).length, 1)
+  await end(child, relay)
+})

@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { TermFilter } from '../lib/term-filter.mjs'
 import { makeTmpdir } from './tmpdir.mjs'
-import { Relay, foregroundOf, isForegroundAsync, loadNative, nativePath, nonPtyPlan, openPty, ptyStdio, setOutputOnly, terminalGone } from '../lib/pty.mjs'
+import { Relay, foregroundOf, isForegroundAsync, loadNative, mayWriteTerminal, nativePath, nonPtyPlan, openPty, ptyStdio, readTostop, setOutputOnly, terminalGone, tostopOf } from '../lib/pty.mjs'
 
 const srcDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 
@@ -23,6 +24,51 @@ test('foregroundOf compares the process group with the terminal foreground group
   assert.equal(foregroundOf('  123     0\n'), false)
   assert.equal(foregroundOf(''), false)
   assert.equal(foregroundOf('0 0'), false)
+})
+
+test('tostopOf reads tostop in the output of stty -a', () => {
+  const lflags = (t) => `speed 9600 baud; 24 rows; 80 columns;\nlflags: icanon isig iexten echo echoe -echok echoke -echonl echoctl\n\t-echoprt -altwerase -noflsh ${t} -flusho pendin -nokerninfo\n\t-extproc\niflags: -istrip icrnl\n`
+  assert.equal(tostopOf(lflags('tostop')), true)
+  assert.equal(tostopOf(lflags('-tostop')), false)
+  assert.equal(tostopOf('lflags: icanon isig\n'), undefined)
+  assert.equal(tostopOf(''), undefined)
+  assert.equal(tostopOf(undefined), undefined)
+})
+
+test('mayWriteTerminal: not a terminal or the foreground, or the background with -tostop', () => {
+  const never = () => assert.fail('not asked')
+  assert.equal(mayWriteTerminal({ isTTY: false, isForeground: never, readTostop: never }), true)
+  assert.equal(mayWriteTerminal({ isTTY: true, isForeground: () => true, readTostop: never }), true)
+  assert.equal(mayWriteTerminal({ isTTY: true, isForeground: () => false, readTostop: () => false }), true)
+  assert.equal(mayWriteTerminal({ isTTY: true, isForeground: () => false, readTostop: () => true }), false)
+  // The settings cannot be read: being stopped is worse than a lost line.
+  assert.equal(mayWriteTerminal({ isTTY: true, isForeground: () => false, readTostop: () => undefined }), false)
+})
+
+test('readTostop reads tostop of the terminal on fd, and undefined for no terminal', { skip: process.platform !== 'darwin' }, () => {
+  const native = loadNative(nativePath(srcDir))
+  const pty = openPty(native, { cols: 80, rows: 24 })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tostop-'))
+  const file = fs.openSync(path.join(dir, 'f'), 'w')
+  try {
+    assert.equal(spawnSync('/bin/stty', ['tostop'], { stdio: [pty.slave, 'ignore', 'ignore'] }).status, 0)
+    assert.equal(readTostop(pty.slave), true)
+    assert.equal(spawnSync('/bin/stty', ['-tostop'], { stdio: [pty.slave, 'ignore', 'ignore'] }).status, 0)
+    assert.equal(readTostop(pty.slave), false)
+    // A write-only descriptor of the terminal (as `2>/dev/tty`).
+    const wo = fs.openSync(pty.path, 'w')
+    try {
+      assert.equal(readTostop(wo), false)
+    } finally {
+      fs.closeSync(wo)
+    }
+    assert.equal(readTostop(file), undefined)
+  } finally {
+    fs.closeSync(file)
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.closeSync(pty.slave)
+    fs.closeSync(pty.master)
+  }
 })
 
 // A stand-in for the user's terminal: stdin (setRawMode) and stdout (write,
@@ -102,23 +148,27 @@ test('relays input and output through a pty that is the controlling terminal', {
 })
 
 test('Ctrl-C through the pty signals the command', { skip: process.platform !== 'darwin' }, async () => {
-  const { stdin, relay, child } = run('trap "exit 7" INT; sleep 5 & wait')
+  const { stdin, stdout, relay, child } = run('trap "exit 7" INT; echo ready; sleep 5 & wait')
+  const exit = exitOf(child)
   relay.start()
-  setTimeout(() => stdin.emit('data', Buffer.from('\x03')), 300)
-  const code = await new Promise((resolve) => child.on('exit', resolve))
+  // After the trap: an earlier Ctrl-C would be lost.
+  await until(() => stdout.text().includes('ready'))
+  stdin.emit('data', Buffer.from('\x03'))
+  const code = await exit
   await relay.close()
   assert.equal(code, 7)
 })
 
 test('resizes the pty with the terminal', { skip: process.platform !== 'darwin' }, async () => {
-  const { stdout, relay, child } = run('trap "stty size; exit 0" WINCH; sleep 5 & wait')
+  const { stdout, relay, child } = run('trap "stty size; exit 0" WINCH; echo ready; sleep 5 & wait')
+  const exit = exitOf(child)
   relay.start()
-  setTimeout(() => {
-    stdout.columns = 50
-    stdout.rows = 20
-    stdout.emit('resize')
-  }, 300)
-  const code = await new Promise((resolve) => child.on('exit', resolve))
+  // After the trap: an earlier SIGWINCH would be ignored.
+  await until(() => stdout.text().includes('ready'))
+  stdout.columns = 50
+  stdout.rows = 20
+  stdout.emit('resize')
+  const code = await exit
   await relay.waitEnd(1000)
   await relay.close()
   assert.equal(code, 0)
@@ -126,13 +176,17 @@ test('resizes the pty with the terminal', { skip: process.platform !== 'darwin' 
 })
 
 test('a large paste is relayed to a program that reads it late', { skip: process.platform !== 'darwin' }, async () => {
-  const { stdin, stdout, relay, child } = run('stty raw -echo; sleep 1; head -c 300000 | wc -c')
+  const { stdin, stdout, relay, child } = run('stty raw -echo; echo ready; sleep 1; head -c 300000 | wc -c')
+  const exit = exitOf(child)
   relay.start()
-  setTimeout(() => stdin.emit('data', Buffer.alloc(300000, 'a')), 200)
-  // The event loop keeps running while the master is full.
+  // After stty raw: a line of the cooked mode holds only 1024 bytes.
+  await until(() => stdout.text().includes('ready'))
+  // The event loop keeps running while the master is full. Counted from the
+  // paste on, not while waiting for the command.
   let ticks = 0
   const timer = setInterval(() => ticks++, 50)
-  const code = await new Promise((resolve) => child.on('exit', resolve))
+  stdin.emit('data', Buffer.alloc(300000, 'a'))
+  const code = await exit
   clearInterval(timer)
   await relay.waitEnd(1000)
   await relay.close()
@@ -193,10 +247,10 @@ test('resume twice relays each key once', { skip: process.platform !== 'darwin' 
 })
 
 test('queued keys keep going to the pty while suspended, without reading the terminal', { skip: process.platform !== 'darwin' }, async () => {
-  const { stdin, stdout, relay, child } = run('stty raw -echo; sleep 1; head -c 300000 | wc -c')
+  const { stdin, stdout, relay, child } = run('stty raw -echo; echo ready; sleep 1; head -c 300000 | wc -c')
   relay.start()
   // After stty raw: a line of the cooked mode holds only 1024 bytes.
-  await sleep(200)
+  await until(() => stdout.text().includes('ready'))
   stdin.emit('data', Buffer.alloc(300000, 'a'))
   relay.suspend()
   // The queue flows into the pty, but stdin stays paused.
@@ -255,9 +309,13 @@ test('drain waits while output keeps coming, until it is quiet', { skip: process
 })
 
 test('drain returns after a moment when the output never stops', { skip: process.platform !== 'darwin' }, async () => {
-  const { relay, child } = run('while :; do echo x; /bin/sleep 0.005; done')
+  // A timer of the runtime, not a process per line: a gap over QUIET_MS would
+  // end the drain rightly. exec: SIGKILL ends the writer too.
+  const writer = "setInterval(() => console.log('x'), 5)"
+  const { stdout, relay, child } = run(`exec ${shq(process.execPath)} -e ${shq(writer)}`)
   relay.start()
-  await sleep(20)
+  // From the first output on: before it, the pty is quiet.
+  await until(() => stdout.text().includes('x'))
   const t = Date.now()
   await relay.drain()
   const took = Date.now() - t
@@ -348,12 +406,12 @@ test('nonPtyPlan gives /dev/null for a terminal stdin and output ptys for termin
   assert.deepEqual(nonPtyPlan({ stdin: t(5), stdout: no, stderr: no }), { stdin: 'ignore', stdout: 'inherit', stderr: 'inherit', ptys: [] })
 })
 
-function runOutput(script, { size = { columns: 90, rows: 25 }, onResize, filter, delay } = {}) {
+function runOutput(script, { size = { columns: 90, rows: 25 }, onResize, filter, delay, mayWriteRestore } = {}) {
   const native = loadNative(nativePath(srcDir))
   const pty = openPty(native, { cols: size.columns, rows: size.rows, mode: 'w' })
   setOutputOnly(pty.slave)
   const stdout = new FakeOutput({ delay })
-  const relay = new Relay({ native, master: pty.master, output: stdout, size, onResize, filter })
+  const relay = new Relay({ native, master: pty.master, output: stdout, size, onResize, filter, mayWriteRestore })
   const child = spawn('/bin/bash', ['-c', script], { stdio: ['ignore', pty.slave, pty.slave], detached: true })
   fs.closeSync(pty.slave)
   return { stdout, relay, child }
@@ -453,6 +511,33 @@ test('an output pty with a filter sets back the states the command left changed 
   // Closing again writes nothing more.
   assert.deepEqual(await relay.close(), { restored: ['sgr'], error: undefined })
   assert.equal(stdout.text(), 'a\x1b[31mb\x1b[0m')
+})
+
+test('an output pty with a filter does not set the states back when mayWriteRestore says no', { skip: process.platform !== 'darwin' }, async () => {
+  const filter = new TermFilter()
+  let asked = 0
+  const mayWriteRestore = () => {
+    asked++
+    return false
+  }
+  const { stdout, relay, child } = runOutput("printf 'a\\033[31mb'", { filter, mayWriteRestore })
+  relay.start()
+  const code = await new Promise((resolve) => child.on('exit', resolve))
+  await relay.waitEnd(1000)
+  assert.deepEqual(await relay.close(), { restored: ['sgr'], skipped: true })
+  assert.equal(code, 0)
+  assert.equal(stdout.text(), 'a\x1b[31mb')
+  assert.equal(asked, 1)
+})
+
+test('an output pty with a filter does not ask mayWriteRestore when there is nothing to set back', { skip: process.platform !== 'darwin' }, async () => {
+  const filter = new TermFilter()
+  const { stdout, relay, child } = runOutput("printf 'a\\n'", { filter, mayWriteRestore: () => assert.fail('not asked') })
+  relay.start()
+  await new Promise((resolve) => child.on('exit', resolve))
+  await relay.waitEnd(1000)
+  assert.deepEqual(await relay.close(), { restored: [] })
+  assert.equal(stdout.text(), 'a\n')
 })
 
 test('an output pty with a filter writes nothing more when the command set the states back', { skip: process.platform !== 'darwin' }, async () => {

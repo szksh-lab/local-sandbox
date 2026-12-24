@@ -160,6 +160,65 @@ test('the launcher does not stop if it was stopped and continued while draining'
   await closed
 })
 
+// The command is continued and stopped again while the launcher drains after
+// the first stop (from another terminal): the later stop is handled as one
+// Ctrl-Z. macOS may not tell the continue (no cont line).
+for (const cont of [true, false]) {
+  test(`a stop while draining after another stop stops the launcher (${cont ? 'with' : 'without'} the cont line)`, async () => {
+    const { relay, kills, stops, send, events, closed } = setup({ drainMs: 100 })
+    send('pid 608')
+    send('stop 19')
+    await sleep(20)
+    if (cont) send('cont')
+    send('stop 19')
+    await sleep(300)
+    assert.equal(stops(), 1)
+    // Nothing continued the command or relayed the input before the launcher stopped.
+    const stopped = relay.calls.indexOf('drain', relay.calls.indexOf('drain') + 1)
+    assert.deepEqual(relay.calls.slice(0, stopped + 1), ['suspend', 'drain', 'suspend', 'drain'])
+    // After stopSelf returns (fg), the command continues once.
+    assert.deepEqual(kills, [[-608, 'SIGCONT']])
+    assert.equal(relay.calls.at(-1), 'resume')
+    events.end()
+    await closed
+  })
+}
+
+test('only the last of several stops while draining counts', async () => {
+  const { kills, stops, send, events, closed } = setup({ drainMs: 100 })
+  send('pid 609')
+  send('stop 19')
+  await sleep(20)
+  send('stop 19')
+  await sleep(20)
+  send('stop 19')
+  await sleep(300)
+  assert.equal(stops(), 1)
+  assert.deepEqual(kills, [[-609, 'SIGCONT']])
+  events.end()
+  await closed
+})
+
+test('the launcher does not stop if the command continues while draining after a second stop', async () => {
+  const { relay, kills, stops, send, events, closed } = setup({ drainMs: 100 })
+  send('pid 610')
+  send('stop 19')
+  await sleep(20)
+  send('stop 19')
+  await sleep(20)
+  send('cont')
+  await sleep(300)
+  assert.equal(stops(), 0)
+  // The command runs: no SIGCONT, and the input is relayed again once.
+  assert.deepEqual(kills, [])
+  assert.deepEqual(
+    relay.calls.filter((c) => c === 'resume'),
+    ['resume'],
+  )
+  events.end()
+  await closed
+})
+
 test('the launcher does not stop if the command ended while draining', async () => {
   const { stops, job, send, events, closed } = setup({ drainMs: 300 })
   send('pid 605')

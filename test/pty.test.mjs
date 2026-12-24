@@ -44,9 +44,16 @@ class FakeOutput extends EventEmitter {
   chunks = []
   columns = 100
   rows = 30
-  write(d) {
-    this.chunks.push(Buffer.from(d))
-    return true
+  // While set, writes fail with it (and nothing is written).
+  fail
+  writes = 0
+  write(d, cb) {
+    this.writes++
+    const err = this.fail
+    if (!err) this.chunks.push(Buffer.from(d))
+    // Like a stream, the callback is called later.
+    if (cb) process.nextTick(() => cb(err))
+    return !err
   }
   text() {
     return Buffer.concat(this.chunks).toString()
@@ -347,6 +354,45 @@ test('terminalGone is true only once the other side of the terminal is closed', 
   }
 })
 
+test('terminalGone is true once the shell that had the terminal exits and the terminal is revoked', { skip: process.platform !== 'darwin', timeout: 20000 }, async () => {
+  const d = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || '/tmp'), 'revoke-'))
+  try {
+    const out = path.join(d, 'out.json')
+    const probe = path.join(d, 'probe.mjs')
+    // Checks its stdout (the terminal) while the shell runs, then after it exits.
+    fs.writeFileSync(
+      probe,
+      `import fs from 'node:fs'
+import { terminalGone } from ${JSON.stringify(path.join(srcDir, 'lib/pty.mjs'))}
+const before = await terminalGone({ 1: 1 })
+let after = false
+for (let i = 0; i < 50 && !after; i++) {
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  after = await terminalGone({ 1: 1 })
+}
+fs.writeFileSync(process.argv[2] + '.tmp', JSON.stringify({ before, after }))
+fs.renameSync(process.argv[2] + '.tmp', process.argv[2])
+`,
+    )
+    // script gives the shell a terminal of its own; ( … &) leaves the probe
+    // there when the shell exits. The input of script is a pipe kept open
+    // (sleep): on its end script sends EOF to the terminal, and Bun's 'pipe'
+    // is a socket, which script refuses.
+    const sh = `set -m; (exec ${JSON.stringify(process.execPath)} ${JSON.stringify(probe)} ${JSON.stringify(out)} &); sleep 1.5`
+    const outer = spawn('/bin/sh', ['-c', 'sleep 30 | exec /usr/bin/script -q /dev/null /bin/bash -c "$0"', sh], { stdio: 'ignore', detached: true })
+    try {
+      await until(() => fs.existsSync(out), 10000)
+    } finally {
+      try {
+        process.kill(-outer.pid, 'SIGKILL')
+      } catch {}
+    }
+    assert.deepEqual(JSON.parse(fs.readFileSync(out, 'utf8')), { before: false, after: true })
+  } finally {
+    fs.rmSync(d, { recursive: true })
+  }
+})
+
 test('terminalGone is false for no descriptor and for one that is no terminal', async () => {
   assert.equal(await terminalGone({}), false)
   const d = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || '/tmp'), 'gone-'))
@@ -359,22 +405,112 @@ test('terminalGone is false for no descriptor and for one that is no terminal', 
   }
 })
 
-test('the relay calls onTerminalLost when the terminal output fails or its input ends', { skip: process.platform !== 'darwin' }, async () => {
+const eio = () => Object.assign(new Error('write EIO'), { code: 'EIO' })
+
+async function until(cond, ms = 3000) {
+  const end = Date.now() + ms
+  while (!cond()) {
+    if (Date.now() > end) throw new Error('timed out')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+
+test('the relay calls onTerminalLost when its input ends, and for failed writes at most once in recheckMs', { skip: process.platform !== 'darwin' }, async () => {
   const native = loadNative(nativePath(srcDir))
   const pty = openPty(native, { cols: 90, rows: 25 })
   const stdin = new FakeInput()
   const stdout = new FakeOutput()
+  stdout.fail = eio()
+  const logs = []
   let lost = 0
-  const relay = new Relay({ native, master: pty.master, input: stdin, output: stdout, onTerminalLost: () => lost++ })
+  const relay = new Relay({
+    native,
+    master: pty.master,
+    input: stdin,
+    output: stdout,
+    onTerminalLost: () => lost++,
+    log: (...a) => logs.push(a.join(' ')),
+    recheckMs: 400,
+  })
   try {
     relay.start()
-    stdout.emit('error', Object.assign(new Error('write EIO'), { code: 'EIO' }))
+    // The first failed write: at once.
+    fs.writeSync(pty.slave, 'a\n')
+    await until(() => lost === 1)
+    const first = Date.now()
+    // More failures, by a write and by the 'error' event (node emits both),
+    // within recheckMs: one call when recheckMs has passed.
+    fs.writeSync(pty.slave, 'b\n')
+    await until(() => stdout.writes === 2)
+    stdout.emit('error', eio())
+    await new Promise((resolve) => setTimeout(resolve, 100))
     assert.equal(lost, 1)
-    // Once for the output: it is dropped afterwards.
-    stdout.emit('error', Object.assign(new Error('write EIO'), { code: 'EIO' }))
-    assert.equal(lost, 1)
-    stdin.emit('end')
+    await until(() => lost === 2)
+    assert.ok(Date.now() - first >= 350, `rechecked after ${Date.now() - first}ms`)
+    await new Promise((resolve) => setTimeout(resolve, 500))
     assert.equal(lost, 2)
+    // Logged once while the writes fail.
+    assert.equal(logs.filter((l) => l.includes('writing to the terminal failed')).length, 1)
+    assert.deepEqual(stdout.chunks, [])
+    // The input ending is not held back.
+    stdin.emit('end')
+    assert.equal(lost, 3)
+  } finally {
+    fs.closeSync(pty.slave)
+    await relay.close()
+  }
+})
+
+test('after failed writes, the output is written again once writing works', { skip: process.platform !== 'darwin' }, async () => {
+  const native = loadNative(nativePath(srcDir))
+  const pty = openPty(native, { cols: 90, rows: 25, mode: 'w' })
+  const stdout = new FakeOutput()
+  stdout.fail = eio()
+  const logs = []
+  let lost = 0
+  const relay = new Relay({
+    native,
+    master: pty.master,
+    output: stdout,
+    onTerminalLost: () => lost++,
+    log: (...a) => logs.push(a.join(' ')),
+  })
+  try {
+    relay.start()
+    fs.writeSync(pty.slave, 'dropped\n')
+    await until(() => lost === 1)
+    stdout.fail = undefined
+    fs.writeSync(pty.slave, 'shown\n')
+    await until(() => stdout.text().includes('shown'))
+    assert.doesNotMatch(stdout.text(), /dropped/)
+    assert.equal(logs.filter((l) => l.includes('writing to the terminal works again')).length, 1)
+    assert.equal(lost, 1)
+  } finally {
+    fs.closeSync(pty.slave)
+    await relay.close()
+  }
+})
+
+test('the relay goes on reading when a write throws', { skip: process.platform !== 'darwin' }, async () => {
+  const native = loadNative(nativePath(srcDir))
+  const pty = openPty(native, { cols: 90, rows: 25, mode: 'w' })
+  const stdout = new FakeOutput()
+  let throws = true
+  const write = stdout.write.bind(stdout)
+  stdout.write = (d, cb) => {
+    if (throws) throw eio()
+    return write(d, cb)
+  }
+  let lost = 0
+  const relay = new Relay({ native, master: pty.master, output: stdout, onTerminalLost: () => lost++ })
+  try {
+    relay.start()
+    fs.writeSync(pty.slave, 'dropped\n')
+    await until(() => lost === 1)
+    throws = false
+    fs.writeSync(pty.slave, 'shown\n')
+    await until(() => stdout.text().includes('shown'))
+    assert.doesNotMatch(stdout.text(), /dropped/)
   } finally {
     fs.closeSync(pty.slave)
     await relay.close()

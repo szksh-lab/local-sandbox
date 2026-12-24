@@ -301,6 +301,14 @@ scripts/build.sh
 scripts/smoke-test.sh
 ```
 
+### Dependency alerts (maintainers)
+
+GitHub does not read `bun.lock`, so the `dependency_submission` workflow sends the packages in it to the dependency graph at every push to `main` and once a week. Dependabot alerts then cover transitive dependencies too.
+
+- If an alert does not affect local-sandbox, dismiss it with a reason and a comment
+- To send the packages again, run the workflow on `main` (`gh workflow run dependency_submission.yaml --ref main`). Don't re-run an old run: it sends the packages of its old commit
+- GitHub disables the workflow after 60 days without activity in the repository. Enable it again with `gh workflow enable dependency_submission.yaml`
+
 ## Processes in the sandbox (`sbx-ps`)
 
 `sbx-ps` lists your processes in local-sandbox's sandboxes, running or left after `sclaude` / `sbx` exited (detached with `setsid`, for one). Run it outside the sandbox; inside it refuses with exit code 1.

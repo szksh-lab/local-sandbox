@@ -7,7 +7,8 @@ import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { TermFilter } from '../lib/term-filter.mjs'
-import { Relay, foregroundOf, loadNative, mayWriteTerminal, nativePath, nonPtyPlan, openPty, ptyStdio, readTostop, setOutputOnly, terminalGone, tostopOf } from '../lib/pty.mjs'
+import { makeTmpdir } from './tmpdir.mjs'
+import { Relay, foregroundOf, isForegroundAsync, loadNative, mayWriteTerminal, nativePath, nonPtyPlan, openPty, ptyStdio, readTostop, setOutputOnly, terminalGone, tostopOf } from '../lib/pty.mjs'
 
 const srcDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 
@@ -369,6 +370,26 @@ test('drain returns after a moment when a write to the terminal never ends', { s
   assert.ok(took >= 150 && took <= 400, `drain took ${took} ms`)
 })
 
+test('isForegroundAsync reads ps, and is false when ps fails or takes too long', async () => {
+  const dir = makeTmpdir('fg-')
+  {
+    const ps = (name, body) => {
+      const p = path.join(dir, name)
+      fs.writeFileSync(p, `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+      return p
+    }
+    assert.equal(await isForegroundAsync(1, { ps: ps('fg', 'echo " 42 42"') }), true)
+    assert.equal(await isForegroundAsync(1, { ps: ps('bg', 'echo " 42 7"') }), false)
+    assert.equal(await isForegroundAsync(1, { ps: ps('fail', 'echo " 42 42"; exit 1') }), false)
+    assert.equal(await isForegroundAsync(1, { ps: path.join(dir, 'missing') }), false)
+    const t = Date.now()
+    assert.equal(await isForegroundAsync(1, { ps: ps('slow', 'exec sleep 5'), timeoutMs: 100 }), false)
+    assert.ok(Date.now() - t < 1000)
+    // ps runs in a process group of its own: another Ctrl-Z does not stop it.
+    assert.equal(await isForegroundAsync(1, { ps: ps('pgid', `[ "$(ps -o pgid= -p $$ | tr -d ' ')" = "$$" ] && echo " 1 1"`) }), true)
+  }
+})
+
 test('nonPtyPlan gives /dev/null for a terminal stdin and output ptys for terminal outputs', () => {
   const t = (rdev) => ({ isTTY: true, rdev })
   const no = { isTTY: false }
@@ -658,6 +679,7 @@ test('terminalGone is false for no descriptor and for one that is no terminal', 
 
 const eio = () => Object.assign(new Error('write EIO'), { code: 'EIO' })
 
+
 async function until(cond, ms = 3000) {
   const end = Date.now() + ms
   while (!cond()) {
@@ -665,6 +687,84 @@ async function until(cond, ms = 3000) {
     await new Promise((resolve) => setTimeout(resolve, 10))
   }
 }
+
+test('hold keeps the output from the terminal and the filter; release writes it and goes on', { skip: process.platform !== 'darwin' }, async () => {
+  const filter = new TermFilter()
+  const { stdout, relay, child } = runOutput("printf a; sleep 0.3; printf '\\033[?7lb'; sleep 0.3; printf c; sleep 0.3", { filter })
+  relay.start()
+  while (!stdout.text().includes('a')) await sleep(2)
+  relay.hold()
+  await sleep(500)
+  assert.equal(stdout.text(), 'a')
+  assert.equal(filter.autoWrapOff, false)
+  relay.release()
+  const code = await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  assert.equal(code, 0)
+  // close() turns auto-wrap back on at the end.
+  assert.equal(stdout.text(), 'a\x1b[?7lbc\x1b[?7h')
+  assert.equal(filter.autoWrapOff, true)
+})
+
+test('output written while held is written after release, and the pty ends after it', { skip: process.platform !== 'darwin' }, async () => {
+  // macOS drops what is left unread in a pty once its last slave is closed:
+  // the command must still run when the relay is released.
+  const filter = new TermFilter()
+  const { stdout, relay, child } = runOutput("printf a; sleep 0.2; printf '\\033[?25lb'; sleep 0.5", { filter })
+  relay.start()
+  while (!stdout.text().includes('a')) await sleep(2)
+  relay.hold()
+  await relay.waitEnd(400)
+  assert.equal(stdout.text(), 'a')
+  assert.equal(filter.cursorHidden, false)
+  relay.release()
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  // close() shows the cursor at the end.
+  assert.equal(stdout.text(), 'a\x1b[?25lb\x1b[?25h')
+  assert.equal(filter.cursorHidden, true)
+  // After the end, hold and release do nothing.
+  relay.hold()
+  relay.release()
+  await sleep(20)
+  assert.equal(stdout.text(), 'a\x1b[?25lb\x1b[?25h')
+})
+
+test('writeRaw writes after the output being written, and resolves with the error of a failed write', { skip: process.platform !== 'darwin' }, async () => {
+  const native = loadNative(nativePath(srcDir))
+  const pty = openPty(native, { cols: 90, rows: 25, mode: 'w' })
+  setOutputOnly(pty.slave)
+  const stdout = new FakeOutput({ delay: 100 })
+  const relay = new Relay({ native, master: pty.master, output: stdout, size: { columns: 90, rows: 25 } })
+  const child = spawn('/bin/bash', ['-c', 'printf x; sleep 0.3; printf y; sleep 2'], { stdio: ['ignore', pty.slave, pty.slave], detached: true })
+  fs.closeSync(pty.slave)
+  relay.start()
+  while (!stdout.text().includes('x')) await sleep(2)
+  // The write of x is in flight (its callback comes 100 ms later).
+  relay.hold()
+  assert.equal(await relay.writeRaw(Buffer.from('R')), undefined)
+  await sleep(400)
+  assert.equal(stdout.text(), 'xR')
+  stdout.fail = eio()
+  assert.equal((await relay.writeRaw(Buffer.from('S')))?.code, 'EIO')
+  stdout.fail = undefined
+  relay.release()
+  await until(() => stdout.text() === 'xRy')
+  process.kill(-child.pid, 'SIGKILL')
+  await exitOf(child)
+  await relay.close()
+})
+
+test('writeRaw resolves with the error when the write throws', async () => {
+  const output = new FakeOutput()
+  output.write = () => {
+    throw new Error('closed')
+  }
+  const relay = new Relay({ native: undefined, master: -1, output, size: { columns: 80, rows: 24 } })
+  assert.equal((await relay.writeRaw(Buffer.from('R')))?.message, 'closed')
+})
 
 test('the relay calls onTerminalLost when its input ends, and for failed writes at most once in recheckMs', { skip: process.platform !== 'darwin' }, async () => {
   const native = loadNative(nativePath(srcDir))

@@ -199,6 +199,83 @@ test('restore follows ?7 split between chunks, and not one cut off at the end', 
   assert.equal(g.stats().count, 1)
 })
 
+test('autoWrapOff tells whether the last ?7 passed turned auto-wrap off, not removed ones', () => {
+  const f = new TermFilter()
+  assert.equal(f.autoWrapOff, false)
+  f.push(Buffer.from(`${E}[?7l\rspin`))
+  assert.equal(f.autoWrapOff, true)
+  f.push(Buffer.from(`${E}[?7h`))
+  assert.equal(f.autoWrapOff, false)
+  f.push(Buffer.from(`${E}[?7l`))
+  f.push(Buffer.from(`${E}[?7;25h${E}[?07h${E}[7h`))
+  assert.equal(f.autoWrapOff, true)
+  f.end()
+  assert.equal(f.autoWrapOff, true)
+})
+
+test('autoWrapOff follows ?7 split between chunks, and not one cut off at the end', () => {
+  const f = new TermFilter()
+  assert.equal(f.push(Buffer.from(`${E}[?`)).toString(), '')
+  assert.equal(f.push(Buffer.from('7')).toString(), '')
+  assert.equal(f.push(Buffer.from('l')).toString(), `${E}[?7l`)
+  assert.equal(f.autoWrapOff, true)
+  f.push(Buffer.from(`${E}[?7`))
+  f.end()
+  assert.equal(f.autoWrapOff, true)
+
+  const g = new TermFilter()
+  g.push(Buffer.from(`${E}[?7`))
+  g.end()
+  assert.equal(g.autoWrapOff, false)
+})
+
+test('cursorHidden tells whether the last ?25 passed hid the cursor, also split between chunks', () => {
+  const f = new TermFilter()
+  assert.equal(f.cursorHidden, false)
+  f.push(Buffer.from(`${E}[?25l`))
+  assert.equal(f.cursorHidden, true)
+  f.push(Buffer.from(`${E}[?25h`))
+  assert.equal(f.cursorHidden, false)
+  assert.equal(f.push(Buffer.from(`${E}[?2`)).toString(), '')
+  assert.equal(f.push(Buffer.from('5l')).toString(), `${E}[?25l`)
+  assert.equal(f.cursorHidden, true)
+  // Removed sequences change nothing.
+  f.push(Buffer.from(`${E}[?7;25h${E}[?025h${E}[25h`))
+  assert.equal(f.cursorHidden, true)
+  // ?7 does not change the cursor, nor ?25 auto-wrap.
+  f.push(Buffer.from(`${E}[?7l`))
+  assert.equal(f.cursorHidden, true)
+  f.push(Buffer.from(`${E}[?25h`))
+  assert.equal(f.autoWrapOff, true)
+})
+
+test('wrapSeq and cursorSeq count the ?7 and ?25 passed, not the removed ones', () => {
+  const f = new TermFilter()
+  assert.deepEqual([f.wrapSeq, f.cursorSeq], [0, 0])
+  f.push(Buffer.from(`${E}[?7l${E}[?7l${E}[?25h`))
+  assert.deepEqual([f.wrapSeq, f.cursorSeq], [2, 1])
+  f.push(Buffer.from(`${E}[?7;25l${E}[?07h${E}[31m`))
+  assert.deepEqual([f.wrapSeq, f.cursorSeq], [2, 1])
+  f.push(Buffer.from(`${E}[?`))
+  assert.deepEqual([f.wrapSeq, f.cursorSeq], [2, 1])
+  f.push(Buffer.from('25l'))
+  assert.deepEqual([f.wrapSeq, f.cursorSeq], [2, 2])
+})
+
+test('autoWrapOff and cursorHidden follow only ?7 and ?25, unlike restore', () => {
+  const f = new TermFilter()
+  f.push(Buffer.from(`${E}[?7l${E}[?25l`))
+  assert.deepEqual([f.autoWrapOff, f.cursorHidden], [true, true])
+  f.push(Buffer.from(`${E}[?7h${E}[?25h${E}8${E}[u`))
+  // ESC 8 / ESC[u make restore() turn auto-wrap on, but no ?7 passed.
+  assert.deepEqual([f.autoWrapOff, f.cursorHidden], [false, false])
+  assert.deepEqual([f.wrapSeq, f.cursorSeq], [2, 2])
+  // restore() does not change them.
+  f.push(Buffer.from(`${E}[?7l`))
+  f.restore()
+  assert.equal(f.autoWrapOff, true)
+})
+
 test('restore sets back the attributes unless an SGR passed last resets them all', () => {
   for (const [s, changed] of [
     [`${E}[31m`, true],

@@ -145,7 +145,7 @@ test('relays input and output through a pty that is the controlling terminal', {
   assert.match(out, /isatty/)
   assert.match(out, /got:hello/)
   assert.match(out, /25 90/)
-  assert.deepEqual(stdin.raw, [true, false])
+  assert.deepEqual(stdin.raw, [false, true, false])
 })
 
 test('Ctrl-C through the pty signals the command', { skip: noPty }, async () => {
@@ -196,16 +196,29 @@ test('a large paste is relayed to a program that reads it late', { skip: noPty }
   assert.ok(ticks > 5)
 })
 
-test('the terminal leaves raw mode when the command lets the pty go but keeps running', { skip: noPty }, async () => {
-  const { stdin, relay, child } = run('exec </dev/null >/dev/null 2>&1; sleep 1')
-  relay.start()
-  await relay.waitEnd(1000)
-  // The pty ended while the command still runs.
-  assert.equal(child.exitCode, null)
-  assert.deepEqual(stdin.raw, [true, false])
-  await new Promise((resolve) => child.on('exit', resolve))
-  await relay.close()
-  assert.deepEqual(stdin.raw, [true, false])
+// The command outlives the checks, and the test stops it: neither the wait for
+// the end of the pty nor the check that the command still runs depends on how
+// long the command lives. The wait is long for a loaded machine, and the test's
+// timeout is longer than the wait (the default 5 s would cut it short and skip
+// finally).
+test('the terminal leaves raw mode when the command lets the pty go but keeps running', { skip: noPty, timeout: 20000 }, async () => {
+  const { stdin, relay, child } = run('exec </dev/null >/dev/null 2>&1; exec sleep 60')
+  const exited = exitOf(child)
+  try {
+    relay.start()
+    // waitEnd also resolves on the timeout: stdin.raw tells whether the pty ended.
+    await relay.waitEnd(10000)
+    assert.deepEqual(stdin.raw, [false, true, false], 'the terminal did not leave raw mode within 10 s of the start')
+    // The pty ended while the command still runs.
+    assert.equal(child.exitCode, null)
+  } finally {
+    try {
+      process.kill(-child.pid, 'SIGKILL')
+    } catch {}
+    await exited
+    await relay.close()
+  }
+  assert.deepEqual(stdin.raw, [false, true, false])
 })
 
 test('suspend holds the keys and leaves raw mode; resume relays them and the new size', { skip: noPty }, async () => {
@@ -214,7 +227,7 @@ test('suspend holds the keys and leaves raw mode; resume relays them and the new
   relay.suspend()
   assert.equal(relay.suspended, true)
   assert.equal(stdin.paused, true)
-  assert.deepEqual(stdin.raw, [true, false])
+  assert.deepEqual(stdin.raw, [false, true, false])
   // No listener: a key now stays in the terminal (for the outer shell).
   stdin.emit('data', Buffer.from('lost\n'))
   // The terminal was resized while the launcher was stopped (no resize event).
@@ -231,7 +244,65 @@ test('suspend holds the keys and leaves raw mode; resume relays them and the new
   assert.match(out, /got:kept/)
   assert.doesNotMatch(out, /lost/)
   assert.match(out, /22 70/)
-  assert.deepEqual(stdin.raw, [true, false, true, false])
+  assert.deepEqual(stdin.raw, [false, true, false, false, true, false])
+})
+
+test('refresh makes the terminal raw again and passes the new size, while relaying in the foreground', { skip: noPty }, async () => {
+  const { stdin, stdout, term, relay, child } = run('read x; echo "got:$x"; stty size')
+  relay.start()
+  assert.deepEqual(stdin.raw, [false, true])
+  // Stopped from outside and continued: the outer shell may have made the
+  // terminal cooked and resized it, while the relay still relays.
+  term.size = { columns: 61, rows: 19 }
+  relay.refresh()
+  // false first: node and Bun skip a switch to the mode they set last.
+  assert.deepEqual(stdin.raw, [false, true, false, true])
+  assert.equal(relay.suspended, false)
+  stdin.emit('data', Buffer.from('k\n'))
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  const out = stdout.text()
+  assert.match(out, /got:k/)
+  assert.match(out, /19 61/)
+})
+
+test('refresh does nothing while suspended, in the background, or after the input stopped', { skip: noPty }, async () => {
+  const { stdin, term, relay, child } = run('sleep 0.3')
+  relay.start()
+  relay.suspend()
+  const n = stdin.raw.length
+  relay.refresh()
+  assert.equal(stdin.raw.length, n)
+  assert.equal(relay.suspended, true)
+  assert.equal(relay.resume(), true)
+  term.foreground = false
+  relay.refresh()
+  assert.equal(stdin.raw.length, n + 2)
+  term.foreground = true
+  stdin.emit('end')
+  const m = stdin.raw.length
+  relay.refresh()
+  assert.equal(stdin.raw.length, m)
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+})
+
+test('resume after a suspend in the background makes the terminal raw again', { skip: noPty }, async () => {
+  const { stdin, term, relay, child } = run('sleep 0.3')
+  relay.start()
+  // bg after a stop from outside: the terminal is left to the outer shell,
+  // and node or Bun still thinks it is raw.
+  term.foreground = false
+  relay.suspend()
+  assert.deepEqual(stdin.raw, [false, true])
+  term.foreground = true
+  assert.equal(relay.resume(), true)
+  assert.deepEqual(stdin.raw, [false, true, false, true])
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
 })
 
 test('resume twice relays each key once', { skip: noPty }, async () => {
@@ -287,7 +358,7 @@ test('the terminal mode is not changed in the background, where the outer shell 
   await exitOf(child)
   await relay.waitEnd(1000)
   await relay.close()
-  assert.deepEqual(stdin.raw, [true])
+  assert.deepEqual(stdin.raw, [false, true])
 })
 
 test('drain waits while output keeps coming, until it is quiet', { skip: noPty }, async () => {
@@ -497,8 +568,8 @@ test('an output pty with a filter ends a link left open while the command runs, 
   assert.equal(stdout.text(), '\x1b]8;;https://example.com/\x1b\\link\x1b]8;;\x1b\\')
 })
 
-const ALL_BACK = '\x1b[0m\x1b[?25h\x1b(B\x1b[?7h'
-const ALL_STATES = ['sgr', 'cursor', 'charset', 'autowrap']
+const ALL_BACK = '\x1b]8;;\x1b\\\x1b[0m\x1b[?25h\x1b(B\x1b[?7h'
+const ALL_STATES = ['link', 'sgr', 'cursor', 'charset', 'autowrap']
 
 test('an output pty with a filter sets back the states the command left changed when it is closed', { skip: noPty }, async () => {
   const filter = new TermFilter()

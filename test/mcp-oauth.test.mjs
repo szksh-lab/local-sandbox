@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { targetsOverlap } from '../lib/config.mjs'
@@ -17,12 +16,13 @@ import {
   refreshAt,
   tokenFields,
 } from '../lib/mcp-oauth.mjs'
+import { makeTmpdir } from './tmpdir.mjs'
 
 const MCP = 'https://mcp.example.com/mcp/slack'
 const ISSUER = 'https://mcp.example.com'
 
 function tmpDir() {
-  return path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-mcp-oauth-'))), 'store')
+  return path.join(fs.realpathSync(makeTmpdir('sbx-mcp-oauth-')), 'store')
 }
 
 // A fake MCP server and authorization server behind a fake fetch.

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { appendProfileRules, assertNewSandbox, markerRules, oauthCallbackRules, ptyRules, ttyRules } from '../lib/profile.mjs'
+import { appendProfileRules, assertNewSandbox, markerRules, noTtyRules, oauthCallbackRules, ptyRules, ttyRules } from '../lib/profile.mjs'
 
 const restrictTtys = (wrapped, tty) => appendProfileRules(wrapped, ttyRules(tty), { pty: true })
 
@@ -60,28 +60,28 @@ test('oauth callback rules allow one port', () => {
   assert.throws(() => oauthCallbackRules('47391'))
 })
 
-const copy = `${'a'.repeat(40)}-20261224081240`
+const version = 'v1.2.3'
 
-test('markerRules allows the marker directory and denies local-sandbox and the copy', () => {
-  assert.deepEqual(markerRules('/Users/u/.local/state/local-sandbox/marker', copy).slice(1), [
+test('markerRules allows the marker directory and denies local-sandbox and the version', () => {
+  assert.deepEqual(markerRules('/Users/u/.local/state/local-sandbox/marker', version).slice(1), [
     '(allow file-read-data (subpath "/Users/u/.local/state/local-sandbox/marker"))',
     '(deny file-read-data (literal "/Users/u/.local/state/local-sandbox/marker/local-sandbox"))',
-    `(deny file-read-data (literal "/Users/u/.local/state/local-sandbox/marker/${copy}"))`,
+    `(deny file-read-data (literal "/Users/u/.local/state/local-sandbox/marker/${version}"))`,
   ])
 })
 
-test('markerRules accepts a SHA-256 tree', () => {
-  assert.doesNotThrow(() => markerRules('/m', `${'b'.repeat(64)}-20261224081240`))
+test('markerRules accepts prereleases and development versions', () => {
+  for (const v of ['v1.2.3-1', 'v1.2.3-rc.1+x', `v0.0.0-${'a'.repeat(40)}`]) assert.doesNotThrow(() => markerRules('/m', v), v)
 })
 
 test('markerRules refuses unexpected paths and names', () => {
-  assert.throws(() => markerRules('m', copy))
-  assert.throws(() => markerRules('/m"x', copy))
-  assert.throws(() => markerRules('/m\\x', copy))
-  assert.throws(() => markerRules('/m\nx', copy))
+  assert.throws(() => markerRules('m', version))
+  assert.throws(() => markerRules('/m"x', version))
+  assert.throws(() => markerRules('/m\\x', version))
+  assert.throws(() => markerRules('/m\nx', version))
   assert.throws(() => markerRules('/m', 'local-sandbox'))
-  assert.throws(() => markerRules('/m', `${'a'.repeat(39)}-20261224081240`))
-  assert.throws(() => markerRules('/m', `${copy}"`))
+  assert.throws(() => markerRules('/m', 'v1/../x'))
+  assert.throws(() => markerRules('/m', `${version}"`))
 })
 
 test('pty rules deny opening the pty by its path, and other terminals', () => {
@@ -92,6 +92,27 @@ test('pty rules deny opening the pty by its path, and other terminals', () => {
   // The deny of the pty's path comes after the rule that leaves it out.
   assert.ok(r.indexOf('(deny file-read-data file-write*') > r.indexOf('require-not'))
   assert.throws(() => ptyRules('/dev/ttys0"x'))
+})
+
+test('pty rules leave out every pty given, and deny opening each by its path', () => {
+  const r = ptyRules(['/dev/ttys012', '/dev/ttys013']).join('\n')
+  // One rule denies the other terminals: a terminal is denied only if it is none of them.
+  assert.match(r, /\(require-all \(regex #"\^\/dev\/ttys"\) \(require-not \(literal "\/dev\/ttys012"\)\) \(require-not \(literal "\/dev\/ttys013"\)\)\)/)
+  assert.match(r, /\(deny file-read-data file-write\* \(literal "\/dev\/ttys012"\)\)/)
+  assert.match(r, /\(deny file-read-data file-write\* \(literal "\/dev\/ttys013"\)\)/)
+  assert.match(r, /ioctl-command TIOCSTI/)
+  assert.throws(() => ptyRules(['/dev/ttys012', '/dev/ttys0"x']))
+  assert.throws(() => ptyRules([]))
+})
+
+test('no-tty rules deny every terminal and TIOCSTI', () => {
+  const r = noTtyRules().join('\n')
+  assert.match(r, /\(deny file-read\* file-write\* file-ioctl \(regex #"\^\/dev\/ttys"\)\)/)
+  assert.doesNotMatch(r, /require-not/)
+  assert.match(r, /ioctl-command TIOCSTI/)
+  // It can be appended without srt's pty rules.
+  const out = appendProfileRules(cmd('(version 1)\n(deny default)'), noTtyRules())
+  assert.match(out, /\(regex #"\^\/dev\/ttys"\)\)/)
 })
 
 test('assertNewSandbox accepts the command srt makes for a new sandbox', () => {

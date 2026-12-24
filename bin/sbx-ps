@@ -5,7 +5,7 @@
 #   sbx-ps
 #
 # It finds them by the markers the launcher puts in the sandbox's profile
-# (libexec/sandbox-check, compiled by sbx-approve), and the processes of
+# (libexec/sandbox-check), and the processes of
 # versions without markers by their environment (LOCAL_SANDBOX=1). See README.
 set -euo pipefail
 
@@ -28,20 +28,23 @@ esac
 
 [ -z "${LOCAL_SANDBOX-}" ] || die "run sbx-ps outside the sandbox"
 
+# The versions (see lib/version.mjs), and the copies sbx-approve installed in
+# the past, whose processes may still run.
+version_re='^v[0-9][0-9A-Za-z.+-]{0,99}$'
 copy_re='^([0-9a-f]{40}|[0-9a-f]{64})-[0-9]{14}$'
 
 state="$HOME/.local/state/local-sandbox"
+share="$HOME/.local/share/local-sandbox"
 self=$(/bin/realpath "${BASH_SOURCE[0]}") || die "cannot resolve the script path"
 root=$(/usr/bin/dirname "$(/usr/bin/dirname "$self")")
-current=
-if [ -d "$state" ]; then
-  state=$(cd "$state" && /bin/pwd -P)
-  [ "$(/usr/bin/dirname "$root")" = "$state/installed" ] && [[ $(/usr/bin/basename "$root") =~ $copy_re ]] ||
-    die "$self is not in an approved copy. Run $state/current/bin/sbx-ps"
-  if [ -e "$state/current" ]; then
-    current=$(/usr/bin/basename "$(/bin/realpath "$state/current")")
-  fi
-fi
+share_real=$(/bin/realpath "$share" 2>/dev/null) || share_real=$share
+case $root in
+"$share" | "$share"/* | "$share_real" | "$share_real"/* | /tmp/claude | /tmp/claude/* | /private/tmp/claude | /private/tmp/claude/*)
+  die "local-sandbox is installed in $root, which the sandbox can write. Install it elsewhere (see README)" ;;
+esac
+[ ! -d "$state" ] || state=$(cd "$state" && /bin/pwd -P)
+current=$(/bin/cat "$root/VERSION") || die "$root/VERSION is missing. Install the whole archive (see README)"
+[[ $current =~ $version_re ]] || die "$root/VERSION has an unexpected version"
 
 helper="$root/libexec/sandbox-check"
 [ -f "$helper" ] && [ ! -L "$helper" ] && [ -x "$helper" ] || helper=
@@ -49,7 +52,7 @@ if [ -n "$helper" ] && "$helper" --self; then
   die "run sbx-ps outside the sandbox"
 fi
 
-# The marker files: probe, local-sandbox and the copies' own.
+# The marker files: probe, local-sandbox and the versions' own.
 marker="$state/marker"
 markers=()
 versions=()
@@ -58,7 +61,7 @@ if [ -n "$helper" ]; then
     markers=("$marker/probe" "$marker/local-sandbox")
     for f in "$marker"/*; do
       name=${f##*/}
-      [[ $name =~ $copy_re ]] && [ -f "$f" ] && [ ! -L "$f" ] || continue
+      [[ $name =~ $version_re || $name =~ $copy_re ]] && [ -f "$f" ] && [ ! -L "$f" ] || continue
       versions+=("$name")
       markers+=("$f")
     done
@@ -66,7 +69,7 @@ if [ -n "$helper" ]; then
     warn "not searching by the markers: the marker files are missing (starting sclaude or sbx once creates them)"
   fi
 else
-  warn "not searching by the markers: no helper (Command Line Tools were missing, or an earlier sbx-approve installed this copy). Install it again with $state/current/bin/sbx-approve"
+  warn "not searching by the markers: $root/libexec/sandbox-check is missing. Install the whole archive (see README)"
 fi
 
 uid=$(/usr/bin/id -u)
@@ -116,16 +119,21 @@ while read -r pid cmd; do
   fi
   case " $cmd " in *" LOCAL_SANDBOX=1 "*) ;; *) continue ;; esac
   version=unknown
-  if [[ " $cmd " =~ \ SBX_SRC_DIR=([^ ]+)\  ]]; then
-    src=${BASH_REMATCH[1]}
-    name=${src##*/}
-    if [ "$src" = "$state/installed/$name" ] && [[ $name =~ $copy_re ]]; then
+  if [[ " $cmd " =~ \ SBX_VERSION=([^ ]+)\  ]]; then
+    name=${BASH_REMATCH[1]}
+    if [[ $name =~ $version_re ]]; then
       version=$name
       # Self-reported: shown only when the markers were not searched, when
       # the current version's processes are found here too.
       if [ "$name" = "$current" ] && [ ${#markers[@]} -eq 0 ]; then
         version="$version (current?)"
       fi
+    fi
+  elif [[ " $cmd " =~ \ SBX_SRC_DIR=([^ ]+)\  ]]; then
+    src=${BASH_REMATCH[1]}
+    name=${src##*/}
+    if [ "$src" = "$state/installed/$name" ] && [[ $name =~ $copy_re ]]; then
+      version=$name
     fi
   fi
   found+=("$pid"$'\t'env$'\t'"$version")

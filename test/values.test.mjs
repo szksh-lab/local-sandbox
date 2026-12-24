@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
+import { rootCertificates } from 'node:tls'
 import { test } from 'node:test'
 import { staticErrors } from '../lib/config.mjs'
 import {
@@ -26,9 +26,10 @@ import {
   startConfigFiles,
   valueSpecErrors,
 } from '../lib/values.mjs'
+import { makeTmpdir } from './tmpdir.mjs'
 
 function tmp() {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-values-')))
+  return fs.realpathSync(makeTmpdir('sbx-values-'))
 }
 
 function exe(p, body = '#!/bin/sh\necho ok\n') {
@@ -495,4 +496,27 @@ test('runFile returns the result of a command that does not read all of its inpu
   const none = await runFile('/bin/sh', ['-c', 'exit 0'])
   assert.equal(none.code, 0)
   assert.equal(none.stdinError, undefined)
+})
+
+test('caCerts leave out duplicates and the standard roots', async () => {
+  const d = tmp()
+  const pem = (body, nl = '\n') => ['-----BEGIN CERTIFICATE-----', ...body, '-----END CERTIFICATE-----'].join(nl)
+  const a = pem(['AAAABBBB', 'CCCC'])
+  const b = pem(['DDDDEEEE'])
+  const c = pem(['FFFFGGGG'])
+  const write = (name, ...blocks) => {
+    fs.writeFileSync(path.join(d, name), blocks.join('\n') + '\n')
+    return { path: path.join(d, name) }
+  }
+  const logs = []
+  const collect = (...caCerts) => collectCaCerts({ caCerts }, { roots: [], home: d, log: (m) => logs.push(m) })
+  // Within an element, between elements, and with other line breaks.
+  assert.deepEqual(
+    await collect(write('1.pem', a, b, a), write('2.pem', pem(['AAAA', 'BBBBCCCC'], '\r\n'), c), write('3.pem', b)),
+    [a, b, c],
+  )
+  // Standard roots.
+  assert.deepEqual(await collect(write('4.pem', rootCertificates[0], a, rootCertificates.at(-1))), [a])
+  assert.deepEqual(await collect(write('5.pem', ...rootCertificates)), [])
+  assert.deepEqual(logs, [])
 })

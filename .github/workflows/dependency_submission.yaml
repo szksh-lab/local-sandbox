@@ -1,0 +1,59 @@
+---
+# Send the packages of bun.lock to GitHub's dependency graph, which doesn't read
+# bun.lock, so that Dependabot alerts cover transitive dependencies.
+name: dependency_submission
+on:
+  push:
+    branches: [main]
+  schedule:
+    # The failure of a run started by a merge of Renovate notifies no human. The
+    # failure of a scheduled run notifies who wrote this schedule.
+    - cron: "23 1 * * 1"
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  # With the ref, or a run on another branch would cancel the one on main.
+  group: ${{ github.workflow }}--${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  snapshot:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      snapshot: ${{ steps.snapshot.outputs.snapshot }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aquaproj/aqua-installer@966f80266c2191b1b85ff936343ebb7b6d5b9ac1 # v4.2.1
+        with:
+          aqua_version: v2.66.7
+      - id: snapshot
+        run: |
+          snapshot=$(bun scripts/dependency-snapshot.mjs)
+          echo "$snapshot" | jq .
+          echo "snapshot=$snapshot" >> "$GITHUB_OUTPUT"
+
+  submit:
+    # Don't check out the repository here: this job has contents: write.
+    needs: [snapshot]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # required to submit dependencies
+    steps:
+      - name: Submit the snapshot
+        run: |
+          response=$(printf '%s' "$SNAPSHOT" | gh api "repos/$GITHUB_REPOSITORY/dependency-graph/snapshots" --input -)
+          echo "$response"
+          # ACCEPTED means that the dependency graph was not updated.
+          if [ "$(jq -r .result <<< "$response")" != SUCCESS ]; then
+            echo "::error::GitHub did not update the dependency graph"
+            exit 1
+          fi
+        env:
+          SNAPSHOT: ${{ needs.snapshot.outputs.snapshot }}
+          GH_TOKEN: ${{ github.token }}

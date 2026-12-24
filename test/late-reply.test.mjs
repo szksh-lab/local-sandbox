@@ -326,3 +326,26 @@ test('a relay closed before it started does not read the input', darwin, async (
   assert.deepEqual(stdin.raw, [])
   assert.equal((await relay.confirm()).skipped, 'not started')
 })
+
+test('the CAN of the query ends a sequence left open in the count too', darwin, async () => {
+  const { stdin, relay, child } = run('true')
+  relay.start()
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  // Left open: the terminal drops it at the CAN of the query.
+  relay.noteOutput('\x1b[')
+  const p = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await p).result, 'answered')
+  // Not the end of a query: the CAN ended it.
+  relay.noteOutput('5n')
+  const q = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  answer(stdin, '\x1b[0n')
+  const r = await q
+  assert.equal(r.result, 'answered')
+  assert.equal(r.queries, r.replies)
+  relay.stopInput('exit')
+})

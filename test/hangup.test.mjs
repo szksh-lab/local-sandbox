@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { HangupWatch, passHup, pollsTerminal } from '../lib/hangup.mjs'
+import { HangupWatch, WHY_INPUT_END, WHY_OUTPUT_FAILED, passHup, pollsTerminal } from '../lib/hangup.mjs'
 
 // A clock moved by hand, and a probe answered by hand.
 function setup() {
@@ -42,10 +42,11 @@ function setup() {
     kinds,
     pollProbe,
     now: () => now,
-    // Answer the oldest probe still waiting.
+    // Answer the oldest probe still waiting: true (gone), false (alive), or
+    // the result itself.
     async answer(gone) {
       assert.ok(probes.length > 0, 'no probe is running')
-      probes.shift()(gone)
+      probes.shift()(typeof gone === 'boolean' ? { state: gone ? 'gone' : 'alive' } : gone)
       await settle()
     },
     async advance(ms) {
@@ -102,15 +103,14 @@ test('stop() before the signals sends nothing', async () => {
   assert.equal(s.pendingTimers(), 0)
 })
 
-test('a probe that returns after stop() is ignored', async () => {
+test('a probe that returns after stop() is only logged', async () => {
   const s = setup()
   s.watch.check({ retry: true, hup: true })
   s.watch.stop()
-  const logs = s.logs.length
   await s.answer(true)
   await s.advance(10000)
   assert.deepEqual(s.sent, [])
-  assert.equal(s.logs.length, logs)
+  assert.deepEqual(s.logs, ['hangup: check (SIGHUP): gone'])
   assert.equal(s.watch.detected, false)
 })
 
@@ -316,6 +316,191 @@ test('poll: after the retries find the terminal there, a poll that finds it gone
   assert.equal(s.kinds[s.kinds.length - 1], 'poll')
   await s.answer(true)
   assert.deepEqual(s.sent.slice(0, 2), ['10000:SIGHUP', '10000:SIGCONT'])
+})
+
+// The lines of the checks, without the ones of ending the command.
+const checks = (s) => s.logs.filter((l) => l.startsWith('hangup: check '))
+
+test('log: each check is logged with its trigger and result', async () => {
+  const s = setup()
+  s.watch.check({ why: WHY_INPUT_END })
+  await s.answer(false)
+  s.watch.check({ why: 'x' })
+  await s.answer({ state: 'unknown', reason: 'write failed: EBADF' })
+  s.watch.check({ why: 'y' })
+  await s.answer(true)
+  assert.deepEqual(s.logs, [
+    'hangup: check (end of the terminal input): alive',
+    'hangup: check (x): cannot tell: write failed: EBADF',
+    'hangup: check (y): gone',
+    'hangup: the terminal is gone; ending the command',
+    'hangup: SIGHUP to the command',
+  ])
+  s.watch.stop()
+})
+
+test('log: a probe that throws is logged as cannot tell, with the message', async () => {
+  const logs = []
+  const watch = new HangupWatch({
+    probe: async () => {
+      throw new Error('boom')
+    },
+    kill: () => {},
+    log: (...a) => logs.push(a.join(' ')),
+  })
+  watch.check({ why: 'x' })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(logs, ['hangup: check (x): cannot tell: boom'])
+  watch.stop()
+})
+
+test('log: SIGHUP and its five retries are numbered', async () => {
+  const s = setup()
+  s.watch.check({ retry: true, hup: true })
+  await s.answer(false)
+  for (let i = 0; i < 5; i++) {
+    await s.advance(1000)
+    await s.answer({ state: 'unknown', reason: 'write failed: EBADF' })
+  }
+  await s.advance(10000)
+  assert.deepEqual(checks(s), [
+    'hangup: check (SIGHUP): alive',
+    ...[1, 2, 3, 4, 5].map((n) => `hangup: check (SIGHUP, retry ${n}/5): cannot tell: write failed: EBADF`),
+  ])
+})
+
+test('log: the triggers that came during a probe are joined in the next check', async () => {
+  const s = setup()
+  s.watch.check({ why: 'x' })
+  s.watch.check({ why: WHY_OUTPUT_FAILED })
+  s.watch.check({ why: WHY_INPUT_END })
+  s.watch.check({ why: WHY_OUTPUT_FAILED })
+  await s.answer(false)
+  await s.answer(false)
+  assert.deepEqual(checks(s), ['hangup: check (x): alive', 'hangup: check (output to the terminal failed, end of the terminal input): alive'])
+})
+
+test('log: a trigger during the probe that finds the terminal gone has no line', async () => {
+  const s = setup()
+  s.watch.check({ retry: true, hup: true })
+  s.watch.check({ why: WHY_INPUT_END })
+  await s.answer(true)
+  await s.advance(10000)
+  assert.deepEqual(s.logs, ['hangup: check (SIGHUP): gone', 'hangup: the terminal is gone; ending the command', 'hangup: SIGTERM to the command', 'hangup: SIGKILL to the command'])
+})
+
+test('log: a check during the wait for a retry takes its place, and the number skips it', async () => {
+  const s = setup()
+  s.watch.check({ retry: true, hup: true })
+  await s.answer(false)
+  await s.advance(500)
+  // Logged though it repeats nothing: it is in the SIGHUP chain.
+  s.watch.check({ why: WHY_OUTPUT_FAILED })
+  await s.answer(false)
+  for (let i = 0; i < 4; i++) {
+    await s.advance(1000)
+    await s.answer(false)
+  }
+  await s.advance(10000)
+  assert.equal(s.probes.length, 0)
+  assert.deepEqual(checks(s), [
+    'hangup: check (SIGHUP): alive',
+    'hangup: check (output to the terminal failed): alive',
+    ...[2, 3, 4, 5].map((n) => `hangup: check (SIGHUP, retry ${n}/5): alive`),
+  ])
+})
+
+test('log: a check for a trigger during a probe does not skip a number, and none goes past 5', async () => {
+  const s = setup()
+  s.watch.check({ retry: true, hup: true })
+  s.watch.check({ why: WHY_OUTPUT_FAILED })
+  await s.answer(false)
+  await s.answer(false)
+  for (let i = 0; i < 5; i++) {
+    await s.advance(1000)
+    await s.answer(false)
+  }
+  await s.advance(10000)
+  assert.equal(s.probes.length, 0)
+  assert.deepEqual(checks(s), [
+    'hangup: check (SIGHUP): alive',
+    'hangup: check (output to the terminal failed): alive',
+    ...[1, 2, 3, 4, 5].map((n) => `hangup: check (SIGHUP, retry ${n}/5): alive`),
+  ])
+})
+
+test('log: a check during the wait for the last retry is logged, and after the chain the same result is not', async () => {
+  const s = setup()
+  s.watch.check({ retry: true, hup: true })
+  await s.answer(false)
+  for (let i = 0; i < 4; i++) {
+    await s.advance(1000)
+    await s.answer(false)
+  }
+  // Waiting for retry 5/5.
+  await s.advance(500)
+  s.watch.check({ why: WHY_OUTPUT_FAILED })
+  await s.answer(false)
+  await s.advance(10000)
+  assert.equal(s.probes.length, 0)
+  // The chain is over: the same result of failed output is not logged again.
+  s.watch.check({ why: WHY_OUTPUT_FAILED })
+  await s.answer(false)
+  const lines = checks(s)
+  assert.equal(lines.length, 6)
+  assert.equal(lines[5], 'hangup: check (output to the terminal failed): alive')
+})
+
+test('log: failed output is logged the first time and when the result changes', async () => {
+  const s = setup()
+  const results = [false, false, { state: 'unknown', reason: 'no answer in 2s' }, { state: 'unknown', reason: 'no answer in 2s' }, false, false]
+  for (const r of results) {
+    s.watch.check({ why: WHY_OUTPUT_FAILED })
+    await s.answer(r)
+  }
+  // Joined with a trigger that does not repeat: logged.
+  s.watch.check({ why: WHY_OUTPUT_FAILED })
+  s.watch.check({ why: WHY_INPUT_END })
+  await s.answer(false)
+  await s.answer(false)
+  assert.deepEqual(checks(s), [
+    'hangup: check (output to the terminal failed): alive',
+    'hangup: check (output to the terminal failed): cannot tell: no answer in 2s',
+    'hangup: check (output to the terminal failed): alive',
+    'hangup: check (end of the terminal input): alive',
+  ])
+})
+
+test('log: polling logs no live terminal, and a result only when it changes', async () => {
+  const s = setup()
+  s.watch.poll(5000, s.pollProbe)
+  const results = [false, { state: 'unknown', reason: 'perl failed' }, { state: 'unknown', reason: 'perl failed' }, false, false, true]
+  for (const r of results) {
+    await s.advance(5000 - (s.now() % 5000))
+    await s.answer(r)
+  }
+  assert.deepEqual(checks(s), ['hangup: check (every 5s): cannot tell: perl failed', 'hangup: check (every 5s): alive', 'hangup: check (every 5s): gone'])
+  s.watch.stop()
+})
+
+test('log: a poll running when SIGHUP comes is not part of the SIGHUP chain', async () => {
+  const s = setup()
+  s.watch.poll(5000, s.pollProbe)
+  await s.advance(5000)
+  s.watch.check({ retry: true, hup: true })
+  await s.answer(false)
+  await s.answer(false)
+  assert.deepEqual(checks(s), ['hangup: check (SIGHUP): alive'])
+  s.watch.stop()
+})
+
+test('log: a poll that returns after stop() follows the rule of repeats', async () => {
+  const s = setup()
+  s.watch.poll(5000, s.pollProbe)
+  await s.advance(5000)
+  s.watch.stop()
+  await s.answer(false)
+  assert.deepEqual(s.logs, [])
 })
 
 test('pollsTerminal', () => {

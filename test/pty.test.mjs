@@ -5,10 +5,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { TermFilter } from '../lib/term-filter.mjs'
 import { makeTmpdir } from './tmpdir.mjs'
-import { Relay, foregroundOf, isForegroundAsync, loadNative, mayWriteTerminal, nativePath, nonPtyPlan, openPty, ptyStdio, readTostop, setOutputOnly, terminalGone, tostopOf } from '../lib/pty.mjs'
+import { WHY_INPUT_END, WHY_OUTPUT_FAILED } from '../lib/hangup.mjs'
+import { Relay, checkTerminal, foregroundOf, isForegroundAsync, loadNative, mayWriteTerminal, nativePath, nonPtyPlan, openPty, ptyStdio, readSize, readTostop, setOutputOnly, tostopOf } from '../lib/pty.mjs'
 
 const srcDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 const noPty = !fs.existsSync(nativePath(srcDir)) && 'needs the native module of node-pty (on Linux scripts/build-pty.sh builds it)'
@@ -66,6 +67,55 @@ test('readTostop reads tostop of the terminal on fd, and undefined for no termin
     assert.equal(readTostop(file), undefined)
   } finally {
     fs.closeSync(file)
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.closeSync(pty.slave)
+    fs.closeSync(pty.master)
+  }
+})
+
+test('readSize reads the size of the terminal on fd, and undefined for no terminal', { skip: noPty }, () => {
+  const native = loadNative(nativePath(srcDir))
+  const pty = openPty(native, { cols: 77, rows: 33 })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'size-'))
+  const file = fs.openSync(path.join(dir, 'f'), 'w')
+  try {
+    assert.deepEqual(readSize(pty.slave), { rows: 33, columns: 77 })
+    // A write-only descriptor of the terminal (as `2>/dev/tty`).
+    const wo = fs.openSync(pty.path, 'w')
+    try {
+      assert.deepEqual(readSize(wo), { rows: 33, columns: 77 })
+    } finally {
+      fs.closeSync(wo)
+    }
+    assert.equal(readSize(file), undefined)
+  } finally {
+    fs.closeSync(file)
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.closeSync(pty.slave)
+    fs.closeSync(pty.master)
+  }
+})
+
+// The launcher reads fd 1 or 2, which Bun cannot pass to a child as its
+// stdin: read them in a child of the same runtime whose stdout and stderr
+// are the terminal.
+test('readSize reads fd 1 and 2', { skip: noPty }, () => {
+  const native = loadNative(nativePath(srcDir))
+  const pty = openPty(native, { cols: 77, rows: 33 })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'size-'))
+  const wo = fs.openSync(pty.path, 'w')
+  try {
+    const out = path.join(dir, 'out')
+    const child = path.join(dir, 'child.mjs')
+    fs.writeFileSync(child, `import fs from 'node:fs'
+const { readSize } = await import(${JSON.stringify(pathToFileURL(path.join(srcDir, 'lib/pty.mjs')).href)})
+fs.writeFileSync(${JSON.stringify(out)}, JSON.stringify([readSize(1), readSize(2)]))
+`)
+    const r = spawnSync(process.execPath, [child], { stdio: ['ignore', pty.slave, wo], timeout: 10000 })
+    assert.equal(r.status, 0)
+    assert.deepEqual(JSON.parse(fs.readFileSync(out, 'utf8')), [{ rows: 33, columns: 77 }, { rows: 33, columns: 77 }])
+  } finally {
+    fs.closeSync(wo)
     fs.rmSync(dir, { recursive: true, force: true })
     fs.closeSync(pty.slave)
     fs.closeSync(pty.master)
@@ -680,17 +730,17 @@ test('an output pty without a filter adds nothing and does not wait for a write 
   assert.equal(stdout.text(), '\x1b[31mb')
 })
 
-test('terminalGone is true only once the other side of the terminal is closed', { skip: noPty }, async () => {
+test('checkTerminal is gone only once the other side of the terminal is closed', { skip: noPty }, async () => {
   const native = loadNative(nativePath(srcDir))
   const pty = openPty(native, { cols: 80, rows: 24 })
   try {
     // The positions of the child: the launcher passes its own 0 to 2 there.
-    assert.equal(await terminalGone({ 0: pty.slave }), false)
-    assert.equal(await terminalGone({ 1: pty.slave }), false)
+    assert.deepEqual(await checkTerminal({ 0: pty.slave }), { state: 'alive' })
+    assert.deepEqual(await checkTerminal({ 1: pty.slave }), { state: 'alive' })
     fs.closeSync(pty.master)
     pty.master = undefined
-    assert.equal(await terminalGone({ 0: pty.slave }), true)
-    assert.equal(await terminalGone({ 1: pty.slave, 2: pty.slave }), true)
+    assert.deepEqual(await checkTerminal({ 0: pty.slave }), { state: 'gone' })
+    assert.deepEqual(await checkTerminal({ 1: pty.slave, 2: pty.slave }), { state: 'gone' })
   } finally {
     for (const fd of [pty.master, pty.slave]) {
       if (fd !== undefined) fs.closeSync(fd)
@@ -698,7 +748,7 @@ test('terminalGone is true only once the other side of the terminal is closed', 
   }
 })
 
-test('terminalGone is true once the shell that had the terminal exits and the terminal is revoked', { skip: noPty, timeout: 20000 }, async () => {
+test('checkTerminal is gone once the shell that had the terminal exits and the terminal is revoked', { skip: noPty, timeout: 20000 }, async () => {
   const d = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || '/tmp'), 'revoke-'))
   try {
     const out = path.join(d, 'out.json')
@@ -707,12 +757,12 @@ test('terminalGone is true once the shell that had the terminal exits and the te
     fs.writeFileSync(
       probe,
       `import fs from 'node:fs'
-import { terminalGone } from ${JSON.stringify(path.join(srcDir, 'lib/pty.mjs'))}
-const before = await terminalGone({ 1: 1 })
+import { checkTerminal } from ${JSON.stringify(path.join(srcDir, 'lib/pty.mjs'))}
+const before = (await checkTerminal({ 1: 1 })).state === 'gone'
 let after = false
 for (let i = 0; i < 50 && !after; i++) {
   await new Promise((resolve) => setTimeout(resolve, 100))
-  after = await terminalGone({ 1: 1 })
+  after = (await checkTerminal({ 1: 1 })).state === 'gone'
 }
 fs.writeFileSync(process.argv[2] + '.tmp', JSON.stringify({ before, after }))
 fs.renameSync(process.argv[2] + '.tmp', process.argv[2])
@@ -737,12 +787,51 @@ fs.renameSync(process.argv[2] + '.tmp', process.argv[2])
   }
 })
 
-test('terminalGone is false for no descriptor and for one that is no terminal', async () => {
-  assert.equal(await terminalGone({}), false)
+test('checkTerminal is alive for no descriptor and for one that is no terminal', async () => {
+  assert.deepEqual(await checkTerminal({}), { state: 'alive' })
   const d = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || '/tmp'), 'gone-'))
   const fd = fs.openSync(path.join(d, 'f'), 'w')
   try {
-    assert.equal(await terminalGone({ 1: fd }), false)
+    assert.deepEqual(await checkTerminal({ 1: fd }), { state: 'alive' })
+  } finally {
+    fs.closeSync(fd)
+    fs.rmSync(d, { recursive: true })
+  }
+})
+
+test('checkTerminal tells why it cannot tell', { skip: noPty }, async () => {
+  const d = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || '/tmp'), 'gone-'))
+  const file = path.join(d, 'f')
+  fs.writeFileSync(file, '')
+  const fd = fs.openSync(file, 'r')
+  try {
+    // write(2) of 0 bytes to a descriptor not open for writing: EBADF.
+    assert.deepEqual(await checkTerminal({ 1: fd }), { state: 'unknown', reason: 'write failed: EBADF' })
+    // A gone terminal wins over another error.
+    const native = loadNative(nativePath(srcDir))
+    const pty = openPty(native, { cols: 80, rows: 24 })
+    fs.closeSync(pty.master)
+    try {
+      assert.deepEqual(await checkTerminal({ 1: fd, 2: pty.slave }), { state: 'gone' })
+    } finally {
+      fs.closeSync(pty.slave)
+    }
+    const r = await checkTerminal({ 1: fd }, { perl: path.join(d, 'no-perl') })
+    assert.equal(r.state, 'unknown')
+    assert.match(r.reason, /^cannot run perl: /)
+    // Answers nothing in time.
+    const slow = path.join(d, 'slow')
+    fs.writeFileSync(slow, '#!/bin/sh\nsleep 10\n')
+    fs.chmodSync(slow, 0o755)
+    assert.deepEqual(await checkTerminal({ 1: fd }, { perl: slow, timeoutMs: 300 }), { state: 'unknown', reason: 'no answer in 0.3s' })
+    const fail = path.join(d, 'fail')
+    fs.writeFileSync(fail, '#!/bin/sh\nexit 2\n')
+    fs.chmodSync(fail, 0o755)
+    assert.deepEqual(await checkTerminal({ 1: fd }, { perl: fail }), { state: 'unknown', reason: 'perl failed' })
+    const odd = path.join(d, 'odd')
+    fs.writeFileSync(odd, '#!/bin/sh\nexit 255\n')
+    fs.chmodSync(odd, 0o755)
+    assert.deepEqual(await checkTerminal({ 1: fd }, { perl: odd }), { state: 'unknown', reason: 'perl ended with 255' })
   } finally {
     fs.closeSync(fd)
     fs.rmSync(d, { recursive: true })
@@ -846,12 +935,16 @@ test('the relay calls onTerminalLost when its input ends, and for failed writes 
   stdout.fail = eio()
   const logs = []
   let lost = 0
+  const whys = []
   const relay = new Relay({
     native,
     master: pty.master,
     input: stdin,
     output: stdout,
-    onTerminalLost: () => lost++,
+    onTerminalLost: (why) => {
+      lost++
+      whys.push(why)
+    },
     log: (...a) => logs.push(a.join(' ')),
     recheckMs: 400,
   })
@@ -878,6 +971,7 @@ test('the relay calls onTerminalLost when its input ends, and for failed writes 
     // The input ending is not held back.
     stdin.emit('end')
     assert.equal(lost, 3)
+    assert.deepEqual(whys, [WHY_OUTPUT_FAILED, WHY_OUTPUT_FAILED, WHY_INPUT_END])
   } finally {
     fs.closeSync(pty.slave)
     await relay.close()

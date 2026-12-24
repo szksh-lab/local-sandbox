@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { TermFilter, escapeBytes, escapeControls } from '../lib/term-filter.mjs'
+import { TermFilter, escapeBytes, escapeConsole, escapeControls } from '../lib/term-filter.mjs'
 
 const E = '\x1b'
 
@@ -681,4 +681,43 @@ test('escapeControls escapes the controls but LF, and keeps the rest', () => {
   assert.equal(escapeControls('line 1\n  line 2\n'), 'line 1\n  line 2\n')
   assert.equal(escapeControls('\x9b2J \x80 \x9f'), '\\u009B2J \\u0080 \\u009F')
   assert.equal(escapeControls('/a\\x1B/日本語 \xa0~'), '/a\\x1B/日本語 \xa0~')
+})
+
+test('escapeConsole passes each method one escaped string, formatted as util.format does', () => {
+  const calls = []
+  const con = {}
+  for (const m of ['log', 'info', 'debug', 'warn', 'error', 'trace']) {
+    con[m] = function (...args) {
+      calls.push({ m, args, self: this })
+    }
+  }
+  escapeConsole(con)
+  con.error(`[SandboxDebug] host a${E}[31mb \x9b2J`)
+  con.warn('%s:%d %o', `h${E}`, 443, { a: `x${E}y` })
+  con.log('line 1\n  line 2', '100%s')
+  con.info('i\x07')
+  con.debug('d\x7f')
+  const err = new Error(`e${E}`)
+  con.error('failed:', err)
+  con.trace(`t${E}`)
+  assert.deepEqual(
+    calls.slice(0, 5).map(({ m, args }) => ({ m, args })),
+    [
+      { m: 'error', args: ['[SandboxDebug] host a\\x1B[31mb \\u009B2J'] },
+      // util.inspect shows ESC in a string as \x1B itself.
+      { m: 'warn', args: ["h\\x1B:443 { a: 'x\\x1By' }"] },
+      { m: 'log', args: ['line 1\n  line 2 100%s'] },
+      { m: 'info', args: ['i\\x07'] },
+      { m: 'debug', args: ['d\\x7F'] },
+    ],
+  )
+  // The stack, lines and all, in one string.
+  assert.equal(calls[5].m, 'error')
+  assert.equal(calls[5].args.length, 1)
+  assert.ok(calls[5].args[0].startsWith('failed: Error: e\\x1B\n    at '), calls[5].args[0])
+  assert.ok(!/[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(calls[5].args[0]))
+  // The method is called on the console it belongs to.
+  assert.ok(calls.slice(0, 6).every(({ self }) => self === con))
+  // trace is not replaced.
+  assert.deepEqual(calls[6], { m: 'trace', args: [`t${E}`], self: con })
 })

@@ -202,6 +202,39 @@ want "pty: fg resumes it with the keys" {got:after[\r\n]}
 expect "outer> "
 send "echo code=\$? same=\$(\[ \"\$(stty -g)\" = \"\$before\" \] && echo yes || echo no)\r"
 want "pty: exit code and terminal settings after Ctrl-Z" {code=5 same=yes[\r\n]}
+# The size changed while stopped (no SIGWINCH reaches the launcher then) is
+# passed on after fg: after Ctrl-Z, and after a stop from outside. Here and
+# below, -\$((1+1)) keeps the echo of the typed line (which may wrap) from
+# matching the pattern.
+send "$env(SBX) /bin/bash --norc --noprofile -c 'trap \"echo winch=\\\$(stty size)\" WINCH; echo resize-stop-\$((1+1)); while :; do sleep 0.2; done'\r"
+want "pty: resize while stopped starts" {resize-stop-2[\r\n]}
+send "\032"
+want "pty: resize while stopped: Ctrl-Z stops the job" {Stopped +[^ (\r\n][^\r\n]*[\r\n]+outer> }
+stty rows 25 columns 60 < $term
+send "fg\r"
+want "pty: fg passes on the size changed after Ctrl-Z" {winch=25 60[\r\n]}
+exec /usr/bin/pkill -TSTP -f {libexec/local-sandbox launcher .*resize-stop}
+want "pty: resize while stopped: TSTP from outside stops the job" {Stopped[^\r\n]*[\r\n]+outer> }
+stty rows 26 columns 61 < $term
+send "fg\r"
+want "pty: fg passes on the size changed after a stop from outside" {winch=26 61[\r\n]}
+send "\003"
+expect "outer> "
+# Without pty mode (stdin is not a terminal), the output pty gets the size
+# changed while stopped after fg. It is not the command's controlling
+# terminal (no SIGWINCH): its size is read.
+send "$env(SBX) /bin/bash --norc --noprofile -c 'exec 3>&1; echo out-pty-\$((1+1)); while :; do echo size=\$(stty size <&3); sleep 0.3; done' </dev/null\r"
+want "output pty: resize while stopped starts" {out-pty-2[\r\n]}
+send "\032"
+want "output pty: Ctrl-Z stops the job" {Stopped[^\r\n]*[\r\n]+outer> }
+stty rows 27 columns 62 < $term
+send "fg\r"
+want "output pty: fg passes on the size changed while stopped" {size=27 62[\r\n]}
+send "\003"
+expect "outer> "
+# Back to the first size: in a narrower terminal, a typed line wraps, and
+# its echo could match a pattern that ends with a line break.
+stty rows 33 columns 101 < $term
 # A signal to the launcher reaches the command, which handles it and ends
 # with its own code (pty-session in between is not ended by it).
 send "$env(SBX) /bin/bash --norc --noprofile -c 'trap \"echo got-term; sleep 1; exit 9\" TERM; echo term-ready; while :; do sleep 0.2; done'\r"

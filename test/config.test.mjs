@@ -250,6 +250,42 @@ test('a place the sandbox can write before the data volume is reported first', {
   assert.doesNotMatch(msg, DATA_VOLUME_MESSAGE)
 })
 
+test('writablePlace finds a way through the data volume, by its spelling', () => {
+  // By the spelling alone, so this runs where /System/Volumes/Data is missing too.
+  const d = tmpHome()
+  const w = path.join(d, 'w')
+  fs.mkdirSync(w)
+  const dv = '/System/Volumes/Data'
+  assert.deepEqual(writablePlace(`${dv}${w}/helper`, [w]), { place: dv, dataVolume: true })
+  assert.deepEqual(writablePlace(dv, [w]), { place: dv, dataVolume: true })
+  assert.equal(writablePlace(`${d}/missing${dv}/x`, [w]), undefined)
+  assert.equal(writablePlace(`${dv}X/y`, [w]), undefined)
+  assert.equal(writablePlace('/system/volumes/data/x', [w]).dataVolume, true)
+  // A symlink to the data volume, dangling or not.
+  fs.symlinkSync(`${dv}${w}/helper`, path.join(d, 'helper'))
+  assert.equal(writablePlace(path.join(d, 'helper'), [w]).dataVolume, true)
+  assert.match(writablePlaceError(path.join(d, 'helper'), [w]), new RegExp(`^${d}/helper ${DATA_VOLUME_MESSAGE.source}`))
+  // The first place on the way decides: a place the sandbox can write before
+  // the data volume is reported as such.
+  fs.symlinkSync(`${dv}${d}/outside`, path.join(w, 'link'))
+  assert.deepEqual(writablePlace(path.join(w, 'link/gpg'), [w]), { place: w, root: w })
+})
+
+test('claudePath, caCerts and the user config through the data volume fail', () => {
+  const home = tmpHome()
+  const dv = `/System/Volumes/Data${home}`
+  fs.mkdirSync(path.join(home, 'safe'))
+  fs.symlinkSync(`${dv}/safe`, path.join(home, 'link'))
+  writeUser(home, { caCerts: [{ path: `${dv}/safe/ca.pem` }], claudePath: '~/link/claude' })
+  assert.throws(() => loadConfig({ srcDir, home, env: {} }), (e) =>
+    e.message.includes(`caCerts[0]: ${dv}/safe/ca.pem goes through /System/Volumes/Data, the data volume's other name`) &&
+    e.message.includes(`claudePath: ${home}/link/claude goes through /System/Volumes/Data, the data volume's other name`))
+  writeUser(home, { caCerts: [{ path: '~/safe/ca.pem' }], claudePath: '~/safe/claude' })
+  assert.doesNotThrow(() => loadConfig({ srcDir, home, env: {} }))
+  // The user config itself, missing or not.
+  assert.throws(() => loadConfig({ srcDir, home, env: { XDG_CONFIG_HOME: `${dv}/.config` } }), DATA_VOLUME_MESSAGE)
+})
+
 test('extraWrite dirs with too many symlinks fail', () => {
   const home = tmpHome()
   fs.mkdirSync(path.join(home, 'end'))

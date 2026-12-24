@@ -194,6 +194,44 @@ test('PATH directories with a symlink through a place the sandbox writes are ski
   assert.equal(logs.length, 1)
 })
 
+const DATA_VOLUME_MESSAGE = "goes through /System/Volumes/Data, the data volume's other name of /Users, /private and others; write the path (and the symlinks on the way) with those names, or do not use a place that has no other name (such as /home)"
+
+test('PATH directories through the data volume are skipped with a reason, missing or not', () => {
+  // By the spelling alone, so this runs where /System/Volumes/Data is missing too.
+  const d = tmp()
+  const w = path.join(d, 'w')
+  const ok = path.join(d, 'ok')
+  exe(path.join(ok, 'tool'))
+  const alias = `/System/Volumes/Data${d}/missing`
+  const bin = path.join(d, 'bin')
+  exe(path.join(bin, 'tool'))
+  fs.symlinkSync(`/System/Volumes/Data${w}/helper`, path.join(bin, 'helper'))
+  const logs = []
+  const r = filteredPathInfo(`${alias}:${bin}:${ok}`, [w], (m) => logs.push(m))
+  assert.equal(r.path, ok)
+  assert.deepEqual(r.skipped, [
+    { dir: alias, reason: `${alias} ${DATA_VOLUME_MESSAGE}` },
+    { dir: bin, reason: `${bin}/helper ${DATA_VOLUME_MESSAGE}` },
+  ])
+  assert.deepEqual(logs, r.skipped.map((x) => `PATH: skipped ${x.dir}: ${x.reason}`))
+  // A name is looked up after them; the error tells why they were skipped.
+  assert.equal(resolveCommand('tool', { pathEnv: `${alias}:${bin}:${ok}`, roots: [w], home: d }), path.join(ok, 'tool'))
+  assert.throws(() => resolveCommand('tool', { pathEnv: `${alias}:${bin}`, roots: [w], home: d }), (e) =>
+    e.message.includes(`; skipped ${alias}: ${alias} ${DATA_VOLUME_MESSAGE}`) && e.message.includes(`; skipped ${bin}: ${bin}/helper ${DATA_VOLUME_MESSAGE}`))
+  // A file through the data volume, by an absolute path.
+  assert.equal(linkChainError(`/System/Volumes/Data${ok}/tool`, [w]), `/System/Volumes/Data${ok}/tool ${DATA_VOLUME_MESSAGE}`)
+  assert.equal(configFileError(`/System/Volumes/Data${ok}/gitconfig`, [w]), `/System/Volumes/Data${ok}/gitconfig ${DATA_VOLUME_MESSAGE}`)
+})
+
+test('PATH directories that exist through the data volume are skipped', { skip: !fs.existsSync(path.join('/System/Volumes/Data', tmp())) && 'no /System/Volumes/Data' }, () => {
+  const d = tmp()
+  const bin = path.join(d, 'bin')
+  exe(path.join(bin, 'tool'))
+  const alias = `/System/Volumes/Data${bin}`
+  assert.deepEqual(filteredPathInfo(`${alias}:${bin}`, []), { path: bin, skipped: [{ dir: alias, reason: `${alias} ${DATA_VOLUME_MESSAGE}` }] })
+  assert.equal(resolveCommand('tool', { pathEnv: `${alias}:${bin}`, roots: [], home: d }), path.join(bin, 'tool'))
+})
+
 test('".." in a PATH directory is taken as the OS takes it', () => {
   const d = tmp()
   const w = path.join(d, 'w')

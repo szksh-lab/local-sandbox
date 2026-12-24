@@ -6,6 +6,7 @@ concurrency:
   group: ${{ github.workflow }}--${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  # Don't add jobs to this file. Add them to wc_test.yaml, which status-check covers.
   status-check:
     runs-on: ubuntu-26.04
     # Not only failure and cancelled: if this job is skipped, it passes.
@@ -22,3 +23,4 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+  # Don't add jobs to this file. Add them to wc_test.yaml, which status-check covers.

@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import os from 'node:os'
 import { PassThrough } from 'node:stream'
 import { test } from 'node:test'
 import { PtyJob, WATCH_MS, parseEvent } from '../lib/pty-job.mjs'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// SIGSTOP and SIGTSTP of the platform: 17 and 18 on macOS, 19 and 20 on Linux.
+// A stop the launcher cannot undo by itself is told by SIGSTOP (kill -STOP).
+const SIGSTOP = os.constants.signals.SIGSTOP
+const SIGTSTP = os.constants.signals.SIGTSTP
 
 // A stand-in for the Relay: records suspend and resume.
 class FakeRelay {
@@ -160,6 +166,70 @@ test('the launcher does not stop if it was stopped and continued while draining'
   await closed
 })
 
+// The command is continued and stopped again while the launcher drains after
+// the first stop (from another terminal): the later stop is handled as one
+// Ctrl-Z. macOS may not tell the continue (no cont line).
+for (const cont of [true, false]) {
+  test(`a stop while draining after another stop stops the launcher (${cont ? 'with' : 'without'} the cont line)`, async () => {
+    let atStop
+    const { relay, kills, stops, send, events, closed } = setup({
+      drainMs: 100,
+      onStopSelf: () => {
+        atStop = { calls: [...relay.calls], kills: kills.length }
+      },
+    })
+    send('pid 608')
+    send(`stop ${SIGTSTP}`)
+    await sleep(20)
+    if (cont) send('cont')
+    send(`stop ${SIGTSTP}`)
+    await sleep(300)
+    assert.equal(stops(), 1)
+    // Nothing continued the command or relayed the input before the launcher stopped.
+    assert.deepEqual(atStop, { calls: ['suspend', 'drain', 'suspend', 'drain'], kills: 0 })
+    // After stopSelf returns (fg), the command continues once.
+    assert.deepEqual(kills, [[-608, 'SIGCONT']])
+    assert.equal(relay.calls.at(-1), 'resume')
+    events.end()
+    await closed
+  })
+}
+
+test('only the last of several stops while draining counts', async () => {
+  const { kills, stops, send, events, closed } = setup({ drainMs: 100 })
+  send('pid 609')
+  send(`stop ${SIGTSTP}`)
+  await sleep(20)
+  send(`stop ${SIGTSTP}`)
+  await sleep(20)
+  send(`stop ${SIGTSTP}`)
+  await sleep(300)
+  assert.equal(stops(), 1)
+  assert.deepEqual(kills, [[-609, 'SIGCONT']])
+  events.end()
+  await closed
+})
+
+test('the launcher does not stop if the command continues while draining after a second stop', async () => {
+  const { relay, kills, stops, send, events, closed } = setup({ drainMs: 100 })
+  send('pid 610')
+  send(`stop ${SIGTSTP}`)
+  await sleep(20)
+  send(`stop ${SIGTSTP}`)
+  await sleep(20)
+  send('cont')
+  await sleep(300)
+  assert.equal(stops(), 0)
+  // The command runs: no SIGCONT, and the input is relayed again once.
+  assert.deepEqual(kills, [])
+  assert.deepEqual(
+    relay.calls.filter((c) => c === 'resume'),
+    ['resume'],
+  )
+  events.end()
+  await closed
+})
+
 test('the launcher does not stop if the command ended while draining', async () => {
   const { stops, job, send, events, closed } = setup({ drainMs: 300 })
   send('pid 605')
@@ -201,6 +271,79 @@ test('after bg the input stays held until the launcher is in the foreground agai
   await sleep(WATCH_MS + 100)
   assert.equal(relay.calls.at(-1), 'resume')
   job.end()
+  events.end()
+  await closed
+})
+
+const conts = (kills, pid) => kills.filter(([p, sig]) => p === -pid && sig === 'SIGCONT').length
+
+test('a command stopped by SIGSTOP stays stopped when the launcher cannot stop', async () => {
+  // stopSelf returns at once and no SIGCONT comes (an orphaned process group).
+  const { relay, kills, stops, send, events, closed } = setup()
+  send('pid 610')
+  send(`stop ${SIGSTOP}`)
+  await sleep(50)
+  assert.equal(stops(), 1)
+  assert.equal(conts(kills, 610), 0)
+  // The input goes on to the pty, to be read once the command continues.
+  assert.equal(relay.calls.at(-1), 'resume')
+  events.end()
+  await closed
+})
+
+test('a command stopped by SIGTSTP is continued when the launcher cannot stop', async () => {
+  const { relay, kills, stops, send, events, closed } = setup()
+  send('pid 611')
+  send(`stop ${SIGTSTP}`)
+  await sleep(50)
+  assert.equal(stops(), 1)
+  assert.deepEqual(kills.at(-1), [-611, 'SIGCONT'])
+  assert.equal(relay.calls.at(-1), 'resume')
+  events.end()
+  await closed
+})
+
+test('a command stopped by SIGSTOP continues when the launcher stopped and fg continued it', async () => {
+  let job
+  // The SIGCONT of fg: the launcher's handler runs reconcile() soon after.
+  const t = setup({ onStopSelf: () => setImmediate(() => job.reconcile()) })
+  job = t.job
+  t.send('pid 612')
+  t.send(`stop ${SIGSTOP}`)
+  await sleep(50)
+  assert.equal(t.stops(), 1)
+  assert.equal(conts(t.kills, 612), 1)
+  assert.equal(t.relay.calls.at(-1), 'resume')
+  t.events.end()
+  await t.closed
+})
+
+test('a command stopped by SIGSTOP continues when the SIGCONT of the launcher comes late', async () => {
+  let job
+  const t = setup({ onStopSelf: () => setTimeout(() => job.reconcile(), 100) })
+  job = t.job
+  t.send('pid 613')
+  t.send(`stop ${SIGSTOP}`)
+  await sleep(50)
+  // Taken as "could not stop" at first.
+  assert.equal(conts(t.kills, 613), 0)
+  await sleep(100)
+  assert.equal(conts(t.kills, 613), 1)
+  t.events.end()
+  await t.closed
+})
+
+test('a signal to a command left stopped by SIGSTOP is followed by SIGCONT', async () => {
+  const { kills, job, send, events, closed } = setup()
+  send('pid 614')
+  send(`stop ${SIGSTOP}`)
+  await sleep(50)
+  assert.equal(conts(kills, 614), 0)
+  job.signal('SIGTERM')
+  assert.deepEqual(kills.slice(-2), [
+    [-614, 'SIGTERM'],
+    [-614, 'SIGCONT'],
+  ])
   events.end()
   await closed
 })

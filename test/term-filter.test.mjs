@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { TermFilter, escapeBytes } from '../lib/term-filter.mjs'
+import { TermFilter, escapeBytes, escapeControls } from '../lib/term-filter.mjs'
 
 const E = '\x1b'
 
@@ -673,4 +673,12 @@ test('sgrChanged and charsetChanged judge as restore does, and reading them chan
   f.taint()
   assert.deepEqual([f.sgrChanged, f.charsetChanged], [true, true])
   assert.deepEqual([f.sgrReplay(), f.charsetReplay()], [`${E}[1m`, `${E}(B`])
+})
+
+test('escapeControls escapes the controls but LF, and keeps the rest', () => {
+  assert.equal(escapeControls('a\x1b]0;pwned\x07b'), 'a\\x1B]0;pwned\\x07b')
+  assert.equal(escapeControls('\x00\t\r\x1f\x7f'), '\\x00\\x09\\x0D\\x1F\\x7F')
+  assert.equal(escapeControls('line 1\n  line 2\n'), 'line 1\n  line 2\n')
+  assert.equal(escapeControls('\x9b2J \x80 \x9f'), '\\u009B2J \\u0080 \\u009F')
+  assert.equal(escapeControls('/a\\x1B/日本語 \xa0~'), '/a\\x1B/日本語 \xa0~')
 })

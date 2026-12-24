@@ -172,6 +172,18 @@ test('the launcher does not stop if the command ended while draining', async () 
   await closed
 })
 
+test('the launcher does not stop if pty-session ended while draining, before end()', async () => {
+  const { stops, helper, send, events, closed } = setup({ drainMs: 300 })
+  send('pid 607')
+  send('stop 18')
+  await sleep(10)
+  helper.emit('exit', 0, null)
+  await sleep(400)
+  assert.equal(stops(), 0)
+  events.end()
+  await closed
+})
+
 test('after bg the input stays held until the launcher is in the foreground again', async () => {
   // stopSelf returns in the background (bg).
   const { relay, kills, stops, job, send, events, closed, state } = setup({ onStopSelf: (s) => (s.foreground = false) })

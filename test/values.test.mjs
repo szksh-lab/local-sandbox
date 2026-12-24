@@ -216,13 +216,15 @@ test('PATH directories that cannot be read are skipped', { skip: process.getuid?
   const notDir = exe(path.join(d, 'file'))
   try {
     // Searchable but not readable: what is in it cannot be checked.
-    fs.chmodSync(dir, 0o311)
-    const r = filteredPathInfo(`${dir}:${notDir}`, [])
-    assert.equal(r.path, '')
-    assert.deepEqual(r.skipped, [
-      { dir, reason: 'cannot read it (EACCES)' },
-      { dir: notDir, reason: 'cannot read it (ENOTDIR)' },
-    ])
+    for (const mode of [0o311, 0o000]) {
+      fs.chmodSync(dir, mode)
+      const r = filteredPathInfo(`${dir}:${notDir}`, [])
+      assert.equal(r.path, '')
+      assert.deepEqual(r.skipped, [
+        { dir, reason: 'cannot read it (EACCES)' },
+        { dir: notDir, reason: 'cannot read it (ENOTDIR)' },
+      ])
+    }
   } finally {
     fs.chmodSync(dir, 0o755)
   }
@@ -246,6 +248,23 @@ test('commands run outside do not find what a skipped PATH directory has', async
   const filtered = filteredPathInfo(ctx.pathEnv, ctx.roots)
   assert.throws(() => resolveCommand('helper', { ...ctx, pathEnv: '', filtered }), (e) => e.message.endsWith(reason))
   assert.equal(resolveCommand('token', { ...ctx, pathEnv: '', filtered }), path.join(d, 'safe/token'))
+})
+
+test('PATH directories are checked on every call, and logged once with onceLog', () => {
+  const d = tmp()
+  const w = path.join(d, 'w')
+  const bin = path.join(d, 'bin')
+  exe(path.join(bin, 'tool'))
+  fs.mkdirSync(w)
+  fs.symlinkSync(path.join(w, 'helper'), path.join(bin, 'helper'))
+  const lines = []
+  const log = onceLog((m) => lines.push(m))
+  assert.equal(filteredPathInfo(bin, [w], log).path, '')
+  assert.equal(filteredPathInfo(bin, [w], log).path, '')
+  assert.equal(lines.length, 1)
+  // Not kept between calls: once the symlink is gone, the directory is used.
+  fs.rmSync(path.join(bin, 'helper'))
+  assert.deepEqual(filteredPathInfo(bin, [w], log), { path: bin, skipped: [] })
 })
 
 test('onceLog passes each line once', () => {

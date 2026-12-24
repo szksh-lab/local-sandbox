@@ -26,11 +26,39 @@ class FakeRelay {
   }
 }
 
-function setup({ foreground = true, drainMs = 0, onStopSelf } = {}) {
-  const relay = new FakeRelay()
+// A Relay with the check of late answers (Relay#confirm): the test answers
+// the check with answer(), or it ends when aborted.
+class LateFakeRelay extends FakeRelay {
+  lateReplies = true
+  #confirm
+  discard() {
+    this.calls.push('discard')
+    return true
+  }
+  holdOutput() {
+    this.calls.push('hold')
+  }
+  releaseOutput() {
+    this.calls.push('release')
+  }
+  confirm({ signal }) {
+    this.calls.push('confirm')
+    return new Promise((resolve) => {
+      this.#confirm = resolve
+      signal.addEventListener('abort', () => resolve({ result: 'aborted' }))
+    })
+  }
+  answer() {
+    this.#confirm({ result: 'answered' })
+  }
+}
+
+function setup({ foreground = true, drainMs = 0, onStopSelf, late = false } = {}) {
+  const relay = late ? new LateFakeRelay() : new FakeRelay()
   relay.drainMs = drainMs
   const state = { foreground }
   const kills = []
+  const confirms = []
   let stops = 0
   const helper = new EventEmitter()
   helper.pid = 500
@@ -43,10 +71,11 @@ function setup({ foreground = true, drainMs = 0, onStopSelf } = {}) {
       stops++
       onStopSelf?.(state)
     },
+    onConfirm: (r) => confirms.push(r),
   })
   const closed = job.attach(helper, events)
   const send = (line) => events.write(`${line}\n`)
-  return { relay, state, kills, stops: () => stops, helper, events, job, closed, send }
+  return { relay, state, kills, confirms, stops: () => stops, helper, events, job, closed, send }
 }
 
 test('parseEvent reads the lines of pty-session', () => {
@@ -214,6 +243,57 @@ test('killAll ends the command group and the pty-session group', async () => {
     [-607, 'SIGKILL'],
     [-500, 'SIGKILL'],
   ])
+  events.end()
+  await closed
+})
+
+test('with the check, the launcher drops the input, drains, holds the output, checks, then holds the input and stops', async () => {
+  const { relay, confirms, stops, send, events, closed } = setup({ late: true })
+  send('pid 610')
+  send('stop 18')
+  await sleep(30)
+  assert.deepEqual(relay.calls, ['discard', 'drain', 'hold', 'confirm'])
+  assert.equal(stops(), 0)
+  relay.answer()
+  await sleep(30)
+  assert.deepEqual(confirms, [{ result: 'answered' }])
+  assert.equal(stops(), 1)
+  // suspend after the check, then stop; on fg the input and the output are back.
+  assert.deepEqual(relay.calls.slice(4), ['suspend', 'resume', 'release'])
+  events.end()
+  await closed
+})
+
+test('the check is aborted and the launcher does not stop when a signal continues the command', async () => {
+  const { relay, kills, stops, job, send, events, closed } = setup({ late: true })
+  send('pid 611')
+  send('stop 18')
+  await sleep(30)
+  assert.equal(relay.calls.at(-1), 'confirm')
+  job.signal('SIGINT')
+  await sleep(30)
+  assert.equal(stops(), 0)
+  assert.deepEqual(kills, [
+    [-611, 'SIGINT'],
+    [-611, 'SIGCONT'],
+  ])
+  // Back to relaying the input and the output.
+  assert.deepEqual(relay.calls.slice(-2), ['resume', 'release'])
+  events.end()
+  await closed
+})
+
+test('the launcher does not stop when the command ends during the check, and the held output is released', async () => {
+  const { relay, stops, job, send, events, closed } = setup({ late: true })
+  send('pid 612')
+  send('stop 9')
+  await sleep(30)
+  assert.equal(relay.calls.at(-1), 'confirm')
+  job.end()
+  await sleep(30)
+  assert.equal(stops(), 0)
+  assert.ok(relay.calls.includes('release'))
+  assert.ok(!relay.calls.includes('suspend'))
   events.end()
   await closed
 })

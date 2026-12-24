@@ -1,0 +1,312 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import path from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { CONFIRM_QUERY, DsrQueryCounter, DsrReplyCounter } from '../lib/late-reply.mjs'
+import { Relay, loadNative, nativePath, openPty, ptyStdio } from '../lib/pty.mjs'
+
+const srcDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const exitOf = (child) => new Promise((resolve) => child.on('exit', resolve))
+const b = (s) => Buffer.from(s, 'latin1')
+const queries = (...chunks) => {
+  const c = new DsrQueryCounter()
+  return chunks.reduce((n, s) => n + c.push(b(s)), 0)
+}
+const replies = (...chunks) => {
+  const c = new DsrReplyCounter()
+  return chunks.reduce((n, s) => n + c.push(b(s)), 0)
+}
+
+test('DsrQueryCounter counts the CSIs ending with n that have a parameter 5', () => {
+  for (const s of ['\x1b[5n', '\x1b[05n', '\x1b[?5n', '\x1b[1;5n', '\x1b[1:5n', '\x1b[5;1n', '\x1b[4294967301n', '\x1b[65536n', 'abc\x1b[5ndef']) {
+    assert.equal(queries(s), 1, JSON.stringify(s))
+  }
+  for (const s of ['\x1b[6n', '\x1b[15n', '\x1b[50n', '\x1b[n', '\x1b[0n', '\x1b[65535n', '\x1b[5m', '\x1b]5n\x07', '5n', '\x1b5n']) {
+    assert.equal(queries(s), 0, JSON.stringify(s))
+  }
+  assert.equal(queries('\x1b[5n\x1b[6n\x1b[5n'), 2)
+})
+
+test('DsrQueryCounter counts U+009B as a CSI, but not a lone 9B', () => {
+  assert.equal(queries('\xc2\x9b5n'), 1)
+  assert.equal(queries('\x9b5n'), 0)
+  // A CSI cut by U+009B, which starts another.
+  assert.equal(queries('\x1b[6\xc2\x9b5n'), 1)
+})
+
+test('DsrQueryCounter skips controls between ESC and [ and inside a CSI', () => {
+  for (const s of ['\x1b\r[5n', '\x1b\x07[5n', '\x1b\x7f[5n', '\x1b[5\rn', '\x1b[5\x7fn', '\x1b[\r5n', '\x1b[5\x80n', '\x1b[5\xc2n']) {
+    assert.equal(queries(s), 1, JSON.stringify(s))
+  }
+  // CAN and SUB end the escape before [.
+  assert.equal(queries('\x1b\x18[5n'), 0)
+  assert.equal(queries('\x1b\x1a[5n'), 0)
+})
+
+test('DsrQueryCounter counts a CSI cut after a parameter 5', () => {
+  for (const s of ['\x1b[5\x18n', '\x1b[5\x1an', '\x1b[5\x1bn', '\x1b[1;5\x18']) {
+    assert.equal(queries(s), 1, JSON.stringify(s))
+  }
+  assert.equal(queries('\x1b[6\x18n'), 0)
+  // The ESC that cut it starts a new one.
+  assert.equal(queries('\x1b[5\x1b[5n'), 2)
+})
+
+test('DsrQueryCounter counts across chunks', () => {
+  assert.equal(queries('\x1b', '[', '5', 'n'), 1)
+  assert.equal(queries('\xc2', '\x9b5n'), 1)
+  assert.equal(queries('\x1b[42', '949672', '97n'), 1)
+})
+
+test('DsrReplyCounter counts ESC [ 0 n and ESC [ 3 n, across chunks', () => {
+  assert.equal(replies('\x1b[0n'), 1)
+  assert.equal(replies('\x1b[3n'), 1)
+  assert.equal(replies('ls\x1b[0n\x1b[0nx'), 2)
+  assert.equal(replies('\x1b', '[0', 'n'), 1)
+  assert.equal(replies('\x1b\x1b[0n'), 1)
+  for (const s of ['\x9b0n', '\xc2\x9b0n', '\x1b[1n', '\x1b[00n', '\x1b[0m', '\x1b[24;1R']) {
+    assert.equal(replies(s), 0, JSON.stringify(s))
+  }
+})
+
+class FakeInput extends EventEmitter {
+  raw = []
+  paused = true
+  setRawMode(v) {
+    this.raw.push(v)
+  }
+  pause() {
+    this.paused = true
+  }
+  resume() {
+    this.paused = false
+  }
+}
+class FakeOutput extends EventEmitter {
+  chunks = []
+  columns = 100
+  rows = 30
+  write(d, cb) {
+    this.chunks.push(Buffer.from(d))
+    if (cb) process.nextTick(() => cb())
+    return true
+  }
+  bytes() {
+    return Buffer.concat(this.chunks)
+  }
+}
+
+function run(script, { lateReplies = true, foreground = true } = {}) {
+  const native = loadNative(nativePath(srcDir))
+  const pty = openPty(native, { cols: 90, rows: 25 })
+  const stdin = new FakeInput()
+  const stdout = new FakeOutput()
+  const term = { foreground }
+  const relay = new Relay({ native, master: pty.master, input: stdin, output: stdout, isForeground: () => term.foreground, readSize: () => undefined, lateReplies })
+  const child = spawn('/bin/bash', ['-c', script], { stdio: ptyStdio(true, pty.slave), detached: true })
+  fs.closeSync(pty.slave)
+  return { stdin, stdout, term, relay, child }
+}
+
+const darwin = { skip: process.platform !== 'darwin' }
+const answer = (stdin, s) => stdin.emit('data', b(s))
+const settled = async (p) => {
+  let done = false
+  p.then(() => (done = true))
+  await sleep(30)
+  return done
+}
+
+test('after the command ends, confirm drops the input until the answers catch up with the queries', darwin, async () => {
+  const { stdin, stdout, relay, child } = run("printf 'x\\033[5ny'")
+  relay.start()
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  // Raw until the check: keys are not echoed.
+  assert.deepEqual(stdin.raw, [true])
+  const p = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  assert.ok(stdout.bytes().subarray(-CONFIRM_QUERY.length).equals(CONFIRM_QUERY))
+  // The answer to the command's query: not the end yet.
+  answer(stdin, '\x1b[0n\x1b[21tTITLE')
+  assert.equal(await settled(p), false)
+  answer(stdin, 'ls\r\x1b[0nmore')
+  const r = await p
+  assert.equal(r.result, 'answered')
+  assert.equal(r.queries, 2)
+  assert.equal(r.replies, 2)
+  assert.ok(r.discarded > 0)
+  relay.stopInput('exit')
+  assert.deepEqual(stdin.raw, [true, false])
+})
+
+test('confirm gives up after the time limit, and the counts start over', darwin, async () => {
+  const { stdin, relay, child } = run("printf '\\033[5n'")
+  relay.start()
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  const r = await relay.confirm({ timeoutMs: 100 })
+  assert.equal(r.result, 'timeout')
+  assert.equal(r.timedOut, true)
+  assert.equal(r.replies, r.queries)
+  // The next check waits for its own answer only.
+  const p = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await p).result, 'answered')
+  relay.stopInput('exit')
+})
+
+test('confirm ends at once when the terminal input ends', darwin, async () => {
+  const { stdin, relay, child } = run('true')
+  relay.start()
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  const t = Date.now()
+  const p = relay.confirm({ timeoutMs: 5000 })
+  await sleep(10)
+  stdin.emit('end')
+  const r = await p
+  assert.equal(r.result, 'the input stopped')
+  assert.ok(Date.now() - t < 1000)
+})
+
+test('answers read before the queries are not counted', darwin, async () => {
+  const { stdin, relay, child } = run("sleep 0.3; printf '\\033[5n'")
+  relay.start()
+  // An old answer in the terminal's input (to something written before).
+  answer(stdin, '\x1b[0n')
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  const p = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  answer(stdin, '\x1b[0n')
+  assert.equal(await settled(p), false)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await p).result, 'answered')
+  relay.stopInput('exit')
+})
+
+test('the queries the launcher notes are waited for', darwin, async () => {
+  const { stdin, relay, child } = run('true')
+  relay.start()
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  relay.noteOutput('sandbox: warning: \x1b[5n\n')
+  const p = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  answer(stdin, '\x1b[0n')
+  assert.equal(await settled(p), false)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await p).result, 'answered')
+  relay.stopInput('exit')
+})
+
+test('confirm reads the input again when it ended suspended in the foreground', darwin, async () => {
+  const { stdin, relay, child } = run("sleep 0.2; printf '\\033[5n'")
+  relay.start()
+  relay.suspend()
+  assert.equal(stdin.paused, true)
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  // Suspended: not read at the end of the pty.
+  assert.equal(stdin.paused, true)
+  const p = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  assert.equal(stdin.paused, false)
+  assert.equal(stdin.raw.at(-1), true)
+  answer(stdin, '\x1b[0n\x1b[0n')
+  assert.equal((await p).result, 'answered')
+  relay.stopInput('exit')
+  assert.equal(stdin.raw.at(-1), false)
+})
+
+test('a suspended input is not read in the background', darwin, async () => {
+  const { stdin, term, relay, child } = run('true')
+  relay.start()
+  term.foreground = false
+  relay.suspend()
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  assert.equal(stdin.paused, true)
+  const r = await relay.confirm()
+  assert.equal(r.skipped, 'not in the foreground')
+  assert.equal(stdin.paused, true)
+})
+
+test('without lateReplies nothing is written and the input stops at the end of the pty', darwin, async () => {
+  const { stdin, stdout, relay, child } = run("printf '\\033[5n'", { lateReplies: false })
+  relay.start()
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  assert.deepEqual(stdin.raw, [true, false])
+  const before = stdout.bytes().length
+  const r = await relay.confirm()
+  assert.equal(r.skipped, 'stdin and stdout are not the same terminal')
+  assert.equal(stdout.bytes().length, before)
+})
+
+test('discard reads the input even when it was paused for a full queue', darwin, async () => {
+  const { stdin, relay, child } = run('sleep 5')
+  relay.start()
+  await sleep(50)
+  // The command reads nothing: the queue fills and the input is paused.
+  stdin.emit('data', Buffer.alloc(2 * 1024 * 1024, 'a'))
+  await sleep(50)
+  assert.equal(stdin.paused, true)
+  assert.equal(relay.discard(), true)
+  assert.equal(stdin.paused, false)
+  child.kill('SIGKILL')
+  await exitOf(child)
+  await relay.close()
+  relay.stopInput('exit')
+})
+
+test('holdOutput keeps the output of the pty from the terminal until releaseOutput', darwin, async () => {
+  const { stdout, relay, child } = run('while :; do printf x; /bin/sleep 0.01; done')
+  relay.start()
+  await sleep(100)
+  assert.equal(relay.discard(), true)
+  relay.holdOutput()
+  // A read in flight may still come in: it is kept, not written.
+  await sleep(50)
+  const held = stdout.bytes().length
+  await sleep(150)
+  assert.equal(stdout.bytes().length, held)
+  // Released (and back to relaying the input, as after fg).
+  assert.equal(relay.resume(), true)
+  relay.releaseOutput()
+  await sleep(150)
+  assert.ok(stdout.bytes().length > held)
+  child.kill('SIGKILL')
+  await exitOf(child)
+  await relay.close()
+})
+
+test('a key relayed after the command ended does not stop the check', darwin, async () => {
+  const { stdin, relay, child } = run("printf '\\033[5n'")
+  relay.start()
+  await exitOf(child)
+  // Before the relay sees the end of the pty: writing it may fail (EIO).
+  answer(stdin, '\x1b[0n')
+  await relay.waitEnd(1000)
+  await relay.close()
+  const p = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  answer(stdin, '\x1b[0n')
+  const r = await p
+  assert.equal(r.result, 'answered')
+  relay.stopInput('exit')
+})

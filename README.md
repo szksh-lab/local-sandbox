@@ -12,7 +12,7 @@ What local-sandbox adds, and why srt's settings alone are not enough:
 |---|---|---|
 | Credentials | The proxy outside the sandbox adds the GitHub token and API credentials to requests. Nothing real is passed into the sandbox | srt's `credentials` masking puts a sentinel in the sandbox and replaces it on egress, including in request bodies, so an API that echoes the body gives the real value back. Obtaining the token (from a CLI, the keychain) is outside srt too |
 | GitHub writes | Pushes only to configured organizations; refuses pushes to `main` / `master`, merges through REST, and direct ref and content updates | srt's request rules match hosts and paths; they do not read which refs a git push updates |
-| Claude Code | A separate `CLAUDE_CONFIG_DIR` with only what is needed copied from `~/.claude`; credentials removed from `mcpServers`; one port opened for the MCP OAuth redirect | `~/.claude` holds session records and plugin tokens that must not be readable, but Claude Code does not work without some of it |
+| Claude Code | A separate `CLAUDE_CONFIG_DIR` with only what is needed copied from `~/.claude`; credentials removed from `mcpServers`; the launcher authenticates HTTP MCP servers with OAuth outside and the proxy adds their tokens (`mcpOAuth`) | `~/.claude` holds session records and plugin tokens that must not be readable, but Claude Code does not work without some of it |
 | git | Commit signing is delegated to the launcher, so the key never enters the sandbox. The sandbox works in its own repos, which git outside never touches | Keys and the safety of git outside are out of srt's scope |
 | Terminal | Rules appended to srt's profile deny other terminals and TIOCSTI | srt's `allowPty` does not distinguish terminals |
 | Hardening outside | The bash and git run outside get a fixed PATH and environment | Part of srt's wrapped command runs in a shell outside the sandbox |
@@ -21,7 +21,7 @@ What local-sandbox adds, and why srt's settings alone are not enough:
 
 Against code in the sandbox (the agent, install scripts of dependencies, builds and tests):
 
-1. Reading credentials: the GitHub token, API credentials, the claude.ai token, the signing key, and credential files
+1. Reading credentials: the GitHub token, API credentials, the claude.ai token, the tokens of the MCP servers in `mcpOAuth`, the signing key, and credential files
 2. Sending data to destinations not allowed
 3. Writing outside the sandbox (the outside repos, the records in `~/.claude`, shell settings and so on), except the files you allow with `extraWrite`
 4. On GitHub, pushing to `main` / `master`, merging through REST, and updating refs and contents directly (GraphQL is left to branch protection)
@@ -287,7 +287,8 @@ Arrays in your file are appended to the defaults (you cannot remove a default en
 | `claudeJsonKeys` | appended | Keys of `~/.claude.json` copied for the sandbox (non-empty strings). From `mcpServers`, `headers`, `headersHelper`, and `env` entries whose names look like tokens or secrets are removed |
 | `trustSandboxRepos` | replaced | If true, the sandbox's repos are trusted in the settings of Claude Code in the sandbox, and the confirmation of `--add-dir` of `sclaude` is not shown (default false). Claude Code passes the trust of a parent directory down, so every repository cloned in the sandbox opens without the trust confirmation, and its hooks, MCP servers and skills run in the sandbox without confirmation and can use the GitHub token the sandbox can use (added by the proxy). No code runs outside. If you set it to true, look at `.claude/` and `.mcp.json` before opening an untrusted repository (someone else's PR, for example) |
 | `env`, `claudeEnv` | appended | Names of environment variables passed into the sandbox (non-empty strings; `claudeEnv` only for `sclaude`). They also reach the bash that runs srt's command outside the sandbox, so names that change its behaviour are refused (a start error): names not in the form of a plain variable name (exported functions such as `BASH_FUNC_env%%`), names starting with `BASH`, `ENV`, `SHELLOPTS`, `PS4`, `POSIXLY_CORRECT`, `CDPATH`, `GLOBIGNORE`, `IFS` |
-| `mcpOAuthCallbackPort` | replaced | The port for the MCP OAuth redirect (see "MCP servers") |
+| `mcpOAuth` | appended | HTTP MCP servers authenticated with OAuth whose tokens the launcher keeps and the proxy adds: `[{"url": "https://..."}]` (see "MCP servers"). `sclaude` only |
+| `mcpOAuthCallbackPort` | replaced | The port for the MCP OAuth redirect of Claude Code in the sandbox, for servers not in `mcpOAuth` (see "MCP servers"). `null` opens no port |
 | `outerRepos` | replaced | The outside repositories, where memory is copied from for `sclaude -C` and the only places the launcher runs git (default empty). They cannot be in or contain a place the sandbox can write |
 | `extraWrite` | replaced | Files outside the sandbox's own places the sandbox can write: `[{"dir": "...", "files": ["*/*.md"]}]`. `dir` is an absolute path, resolved to its real path at start; it cannot have `*?[]` or a segment starting with `.`, or be in a git dir or the launcher's and the sandbox's directories. `files` are patterns relative to `dir`, where `*` matches within a segment; `**`, `?`, `[]`, `..` and segments starting with `.` are refused. Files whose names start with `.` (and anything under such directories) are never writable. At start and exit the launcher removes symlinks on the way of the patterns, and refuses to start if an entry has `*?[]` in its name or a directory matches the last segment (srt would then allow everything below it) |
 | `setEnv` | replaced | Environment variables set in the sandbox, as `{"NAME": "value"}`. `{SBX_REPOS}` in values is replaced with the sandbox's repos. The names refused for `env` and names starting with `SBX_` are refused. The launcher's own variables win. `setEnv` overrides the default `GHQ_ROOT` (see "The sandbox's repos"), and `env` overrides `setEnv` |
@@ -372,6 +373,7 @@ The launcher never refreshes the claude.ai token; it reads the keychain again wh
 | `~/.local/state/local-sandbox/installed/`, `current` | approved launchers | readable, not writable |
 | `~/.local/state/local-sandbox/` (zdotdir, gh, npmrc, corp-ca.pem (`caCerts`), the signing socket) | settings the launcher writes | readable, not writable |
 | `~/.local/state/local-sandbox/log/` | the launcher's log | not readable |
+| `~/.local/state/local-sandbox/mcp-oauth/` | the tokens of `mcpOAuth` and the clients the launcher registered | not readable |
 | `~/.local/share/local-sandbox/claude/` | the config directory of Claude Code in the sandbox (`CLAUDE_CONFIG_DIR`) | writable |
 | `~/.local/share/local-sandbox/tmp/`, `cache/` | `TMPDIR` and Claude Code's temporary directory (`CLAUDE_CODE_TMPDIR`), caches of Go and npm | writable |
 | `~/.local/share/local-sandbox/aqua/` | the sandbox's `AQUA_ROOT_DIR` (if aqua is used) | writable (not the directory itself) |
@@ -381,8 +383,34 @@ The launcher never refreshes the claude.ai token; it reads the keychain again wh
 
 ## MCP servers
 
-- For HTTP MCP servers authenticated with OAuth, add them to `writeAllow` with `keepAuthorization` to keep `Authorization`. OAuth is done again inside the sandbox. That token is readable by code in the sandbox
+### `mcpOAuth` (recommended)
+
+For HTTP MCP servers authenticated with OAuth, list them in `mcpOAuth`. The launcher authenticates outside the sandbox and the proxy adds `Authorization: Bearer <token>` to the requests to them (any method, on port 443, under the path of `url`). The tokens never enter the sandbox.
+
+```json
+{
+  "mcpOAuth": [
+    { "url": "https://mcp.example.com/mcp/slack" },
+    { "url": "https://mcp.example.com/mcp/jira" }
+  ]
+}
+```
+
+- Authentication: when a request comes to a server with no usable token, the launcher opens the authorization URL in your default browser (also printed to the terminal and the log). It finds the authorization server from the server's Protected Resource Metadata, registers itself as a client (dynamic client registration; servers without it are not supported), and uses PKCE. The redirect is received on `127.0.0.1` outside the sandbox
+- The first `sclaude` opens one browser tab per server without a token. Claude Code usually gives up connecting first and shows the server as failed: finish the authentication in the browser, then reconnect with `/mcp`
+- Only one authentication per server runs at a time across every `sclaude`. After a failure, the server is not authenticated again for 30 seconds (requests get 503 meanwhile)
+- Tokens are refreshed with the refresh token before they expire, in the background. If the server refuses the token (it was revoked), Claude Code in the sandbox may start its own OAuth (which fails) and mark the server as needing authentication: start `sclaude` again
+- Do not consent in a tab the launcher did not open: compare it with the URL printed to the terminal
+- Tokens are kept in `~/.local/state/local-sandbox/mcp-oauth/` (not readable from the sandbox), shared by every `sclaude`. Remove the directory to log out or to authenticate again
+- The host of an `mcpOAuth` server cannot be in `writeAllow` (`sclaude` refuses to start): Claude Code in the sandbox could register a client and get tokens of its own there. So list in `mcpOAuth` every MCP server of that host you use; the others are refused. An authorization server whose endpoints the sandbox could write to (a host in `writeAllow`, or under an `mcpOAuth` or `inject` target) fails the authentication
+- At start, `sclaude` removes from the sandbox's Claude Code the tokens it got before for the `mcpOAuth` servers, and its records of servers needing authentication. Tokens it got before are not revoked by this: revoke them on the server if you can
+
+### `keepAuthorization`
+
+For HTTP MCP servers on other hosts, you can instead add them to `writeAllow` with `keepAuthorization` to keep `Authorization`. OAuth is then done inside the sandbox, and the token is readable by code in the sandbox.
+
 - The OAuth redirect is received only on one port, `mcpOAuthCallbackPort` in `config.json` (default 47391, `MCP_OAUTH_CALLBACK_PORT`). It is the only port the sandbox can listen on, and other services on localhost cannot be reached. Seatbelt's `localhost` matches every address, so this port may be reachable from the LAN (it listens only during authentication). If two `sclaude` authenticate at once, the later one fails to take the port
+- If no server uses `keepAuthorization`, set `mcpOAuthCallbackPort` to `null` to close the port
 
 ## Remaining risks
 
@@ -390,6 +418,7 @@ The main ones:
 
 - Code in the sandbox can operate GitHub within the App's permissions with the token the proxy adds. GraphQL writes (`mergePullRequest`, `createCommitOnBranch` and so on) cannot be narrowed by path, so it can merge or commit to the default branch too (use branch protection)
 - Commits made in the sandbox are signed with your gpg key too. Review PRs before merging
+- Code in the sandbox can use the `mcpOAuth` servers with your permissions through the proxy (it cannot read the tokens). It can make the launcher start an authentication and open a browser tab (per server, at most once per 30 seconds after a failure). It can also open a consent page itself (with a client it registered before, for example); if you consent and `mcpOAuthCallbackPort` is open, it receives the authorization code, which it can exchange for tokens from anywhere that reaches the token endpoint. The tokens of `keepAuthorization` servers are readable in the sandbox
 - If people or tools outside the sandbox (git, editors, Claude Code outside, the shell prompt) read and run the contents of the sandbox's repos (git config and hooks, `.claude/`, `.vscode`, Makefile, `aqua.yaml`, package scripts and so on), code runs there. "Settings of Claude Code outside" tells Claude Code outside, but cannot block everything
 - If you open a sandbox's session with `claude --resume` outside and its cwd is in the sandbox's repos, Claude Code outside may run the hooks in `.claude/settings.json` the sandbox wrote
 - Changes the sandbox pushed to GitHub run code when you pull or check them out and run them outside. Review PRs before merging

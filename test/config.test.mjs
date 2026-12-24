@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { extraWriteRules, loadConfig, mergeConfig, scanExtraWrite, staticErrors, userConfigPath } from '../lib/config.mjs'
+import { extraWriteRules, loadConfig, mergeConfig, scanExtraWrite, staticErrors, targetsOverlap, userConfigPath } from '../lib/config.mjs'
 
 const srcDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -182,4 +182,33 @@ test('string array keys missing from the defaults load as empty arrays', () => {
   for (const key of ['allowedDomains', 'denyRead', 'claudeJsonKeys', 'env', 'claudeEnv']) assert.deepEqual(config[key], [], key)
   fs.writeFileSync(path.join(src, 'config.json'), '{"env": "HOME"}')
   assert.throws(() => loadConfig({ srcDir: src, home: tmpHome(), env: {} }), /env must be an array of strings/)
+})
+
+test('mcpOAuth elements are checked', () => {
+  assert.deepEqual(staticErrors({ mcpOAuth: [{ url: 'https://a.example/mcp/x' }, { url: 'https://a.example/mcp/y' }] }), [])
+  const errs = (m) => staticErrors({ mcpOAuth: m }).join('\n')
+  assert.match(errs([{ url: 'http://a.example/mcp' }]), /only https on port 443 can be an mcpOAuth target/)
+  assert.match(errs([{ url: 'https://a.example:8443/mcp' }]), /port 443/)
+  assert.match(errs([{ url: 'https://api.github.com/x' }]), /GitHub hosts/)
+  assert.match(errs([{ url: 'https://a.example/mcp', headers: {} }]), /unknown key headers/)
+  assert.match(errs([{}]), /url must be a string/)
+  assert.match(errs(['https://a.example']), /must be an object/)
+  assert.match(errs({ url: 'https://a.example' }), /must be an array/)
+  assert.match(errs([{ url: 'https://a.example/mcp' }, { url: 'https://a.example/mcp/x' }]), /mcpOAuth\[1\].*overlaps mcpOAuth\[0\]/)
+  assert.match(errs([{ url: 'https://a.example/' }, { url: 'https://a.example/mcp/x' }]), /overlaps/)
+})
+
+test('targets overlap when one path is under the other on the same host', () => {
+  assert.equal(targetsOverlap({ host: 'a', basePath: '/mcp' }, { host: 'a', basePath: '/mcp/x' }), true)
+  assert.equal(targetsOverlap({ host: 'a', basePath: '/' }, { host: 'a', basePath: '/x' }), true)
+  assert.equal(targetsOverlap({ host: 'a', basePath: '/mcp' }, { host: 'a', basePath: '/mcpx' }), false)
+  assert.equal(targetsOverlap({ host: 'a', basePath: '/mcp' }, { host: 'b', basePath: '/mcp' }), false)
+})
+
+test('mcpOAuth is appended, and its store is in the default denyRead', () => {
+  const home = tmpHome()
+  writeUser(home, { mcpOAuth: [{ url: 'https://a.example/mcp' }] })
+  const { config } = loadConfig({ srcDir, home, env: {} })
+  assert.deepEqual(config.mcpOAuth, [{ url: 'https://a.example/mcp' }])
+  assert.ok(config.denyRead.includes('~/.local/state/local-sandbox/mcp-oauth'))
 })

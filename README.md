@@ -263,7 +263,7 @@ The launcher handles your credentials outside the sandbox, so verify the archive
 
 - `gh attestation verify` checks that the release workflow of this repository built the archive from `main`. Do not leave out `--source-ref`: code in a sandbox can push tags and branches, but not `main`. `sclaude` and `sbx` do not verify anything when they start
 - Keep the files of the archive together. `bin/sclaude` alone does not work
-- Any place works if the sandbox cannot write it. `sclaude` and `sbx` refuse to start if the directory overlaps `~/.local/share/local-sandbox/`, `/tmp/claude` or a `dir` of `extraWrite` (either one in the other), or if a file is missing or is a link out of the directory
+- Any place works if the sandbox cannot write it. `sclaude` and `sbx` refuse to start if the directory overlaps a place the sandbox can write (`~/.local/share/local-sandbox/`, `/tmp/claude`, `~/.claude/debug`, `~/.npm/_logs` or a `dir` of `extraWrite`; either one in the other), or if a file is missing or is a link out of the directory
 - The executable is not signed with an Apple Developer ID, so macOS may block an archive downloaded with a browser. Use `gh` as above
 
 ### Update

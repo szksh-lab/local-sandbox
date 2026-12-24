@@ -34,7 +34,10 @@ owner_of_origin() {
 
 # SBX_GH_ORG=<org> (or GHTKN_APP=<org>/write) chooses the organization.
 want=${SBX_GH_ORG:-}
-[ -n "$want" ] || want=${GHTKN_APP%%/*}
+if [ -z "$want" ]; then
+  want=${GHTKN_APP:-}
+  want=${want%%/*}
+fi
 marker=
 if [ -n "${SBX_GH_ORG:-}${GHTKN_APP:-}" ]; then
   if org=$(listed "$want"); then

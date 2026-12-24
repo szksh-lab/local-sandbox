@@ -1,5 +1,5 @@
-// The helper of sbx-ps (outside the sandbox). sbx-approve compiles it into
-// libexec/sandbox-check of the installed copy.
+// The helper of sbx-ps (outside the sandbox). scripts/build.sh compiles it
+// into libexec/sandbox-check.
 //
 //   sandbox-check <path>...   reads pids from stdin, one per line, and prints
 //                             "<pid> <r>..." for each pid in a sandbox, where

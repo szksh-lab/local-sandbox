@@ -1,0 +1,28 @@
+---
+# Run the unit tests that need no macOS. The rest is run on a Mac by hand (see
+# "Test" in README), because macOS runners are often not available.
+name: test (workflow_call)
+on: workflow_call
+permissions: {}
+jobs:
+  test:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aquaproj/aqua-installer@966f80266c2191b1b85ff936343ebb7b6d5b9ac1 # v4.2.1
+        with:
+          aqua_version: v2.66.7
+      - run: bun install --frozen-lockfile --ignore-scripts
+      # The tests of SIGQUIT end Bun with a core dump of several GB (sparse).
+      # Ubuntu pipes it to systemd-coredump, even with `ulimit -c 0`, which takes
+      # longer than the timeout of the tests. So don't pipe it, and then don't
+      # write it either.
+      - run: |
+          sudo sysctl -w kernel.core_pattern=core
+          ulimit -c 0
+          bun test

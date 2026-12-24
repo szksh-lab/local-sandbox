@@ -1,0 +1,23 @@
+---
+name: pull_request
+on: pull_request
+permissions: {}
+concurrency:
+  group: ${{ github.workflow }}--${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  status-check:
+    runs-on: ubuntu-26.04
+    # Not only failure and cancelled: if this job is skipped, it passes.
+    if: always() && needs.test.result != 'success'
+    timeout-minutes: 10
+    permissions: {}
+    needs:
+      - test
+    steps:
+      - run: exit 1
+
+  test:
+    uses: ./.github/workflows/wc_test.yaml
+    permissions:
+      contents: read

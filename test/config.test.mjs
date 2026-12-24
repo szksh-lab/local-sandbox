@@ -3,8 +3,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { EMPTY_HISTORY, extraWriteRules, historyErrors, loadConfig, mergeConfig, mergeHistory, oauthCallbackPort, parseHistory, placesOf, resolveExtraWrite, scanExtraWrite, staticErrors, targetsOverlap, userConfigPath, writableRoots } from '../lib/config.mjs'
+import { EMPTY_HISTORY, extraWriteRules, historyErrors, loadConfig, mergeConfig, mergeHistory, oauthCallbackPort, parseHistory, placesOf, resolveExtraWrite, scanExtraWrite, staticErrors, targetsOverlap, userConfigPath, writablePlace, writableRoots } from '../lib/config.mjs'
 import { ReplacedError } from '../lib/replace.mjs'
+import { filteredPath } from '../lib/values.mjs'
 import { makeTmpdir } from './tmpdir.mjs'
 
 const srcDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -188,6 +189,9 @@ test('extraWrite dirs going through the sandbox directories fail', () => {
   fs.symlinkSync(path.join(home2, '.claude/debug/x'), path.join(home2, 'link'))
   writeUser(home2, { extraWrite: [{ dir: '~/link', files: ['*'] }] })
   assert.throws(() => loadConfig({ srcDir, home: home2, env: {} }), /goes through .*\.claude\/debug, which the sandbox can write \(the sandbox's directories\)/)
+  // When the target exists, its real path is in the sandbox's directories.
+  fs.mkdirSync(path.join(home2, '.claude/debug/x'))
+  assert.throws(() => loadConfig({ srcDir, home: home2, env: {} }), (e) => e.message.includes('has a segment starting with "."') && e.message.includes("is in the sandbox's or the launcher's directories") && !e.message.includes('goes through'))
   // A real path in the sandbox directories gets only the old message.
   const home3 = tmpHome()
   writeUser(home3, { extraWrite: [{ dir: '~/.local/share/local-sandbox/x', files: ['*'] }] })
@@ -224,15 +228,16 @@ test('extraWrite dirs going through the data volume fail', { skip: !dataVolumeNa
     assert.match(msg, DATA_VOLUME_MESSAGE, name)
     assert.doesNotMatch(msg, /which the sandbox can write/, name)
   }
-  // A written with the data volume: A is refused, and B is not seen under A.
+  // A written with the data volume: A is refused. (B may be reported too: the
+  // realpath of Bun gives the usual name of A, that of Node does not.)
   const home = tmpHome()
   const msg = overlapLoad(home, { dir: '~/notes/x.md', files: ['*'] }, { dir: `${dataVolumeName(home)}/notes`, files: ['*.md'] }) ?? ''
   assert.match(msg, new RegExp(`dir ${dataVolumeName(home)}/notes goes through /System/Volumes/Data,`))
-  assert.doesNotMatch(msg, /dir ~\/notes\/x\.md/)
-  // The sandbox's directories written with the data volume.
+  // The sandbox's directories written with the data volume. With the realpath
+  // of Bun they are refused by their usual name.
   const home2 = tmpHome()
   writeUser(home2, { extraWrite: [{ dir: '/System/Volumes/Data/private/tmp/claude/x', files: ['*'] }] })
-  assert.throws(() => loadConfig({ srcDir, home: home2, env: {} }), DATA_VOLUME_MESSAGE)
+  assert.throws(() => loadConfig({ srcDir, home: home2, env: {} }), (e) => DATA_VOLUME_MESSAGE.test(e.message) || /is in the sandbox's or the launcher's directories/.test(e.message))
 })
 
 test('a place the sandbox can write before the data volume is reported first', { skip: !dataVolumeName(tmpHome()) && 'no /System/Volumes/Data' }, () => {
@@ -429,6 +434,41 @@ test('writableRoots uses the extraWrite dirs resolved at start', () => {
   assert.ok(!writableRoots(config, home).includes('/x'))
 })
 
+test('writableRoots counts ~/.claude/debug and ~/.npm/_logs, whatever denyRead and claudeReadable say', () => {
+  const home = tmpHome()
+  const roots = writableRoots({}, home)
+  assert.ok(roots.includes(path.join(home, '.claude/debug')))
+  assert.ok(roots.includes(path.join(home, '.npm/_logs')))
+  // In them, and through an outside symlink pointing into them.
+  fs.mkdirSync(path.join(home, '.claude/debug'), { recursive: true })
+  fs.writeFileSync(path.join(home, '.claude/debug/gpg'), '')
+  fs.symlinkSync(path.join(home, '.claude/debug/gpg'), path.join(home, 'gpg'))
+  assert.equal(writablePlace(path.join(home, '.claude/debug/gpg'), roots).root, path.join(home, '.claude/debug'))
+  assert.equal(writablePlace(path.join(home, 'gpg'), roots).root, path.join(home, '.claude/debug'))
+  // Missing at start.
+  assert.equal(writablePlace(path.join(home, '.npm/_logs/bin/node'), roots).root, path.join(home, '.npm/_logs'))
+  assert.equal(writablePlace(path.join(home, '.claude/local/claude'), roots), undefined)
+  // PATH drops the directories in them.
+  assert.equal(filteredPath(`/usr/bin:${home}/.npm/_logs/bin:${home}/.claude/debug:/bin`, roots), '/usr/bin:/bin')
+})
+
+test('writableRoots counts ~/.claude/debug when ~/.claude is a symlink', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'dots/claude/debug'), { recursive: true })
+  fs.symlinkSync(path.join(home, 'dots/claude'), path.join(home, '.claude'))
+  const roots = writableRoots({}, home)
+  assert.ok(roots.includes(path.join(home, 'dots/claude/debug')))
+  for (const p of ['.claude/debug/gpg', 'dots/claude/debug/gpg']) {
+    assert.equal(writablePlace(path.join(home, p), roots).root, path.join(home, 'dots/claude/debug'))
+  }
+})
+
+test('outerRepos cannot contain ~/.claude/debug', () => {
+  const home = tmpHome()
+  writeUser(home, { outerRepos: ['~/.claude'] })
+  assert.throws(() => loadConfig({ srcDir, home, env: {} }), /outerRepos: ~\/\.claude .* is in or contains a place the sandbox can write/)
+})
+
 test('extraWriteRules and scanExtraWrite need the resolved dirs', () => {
   const config = { extraWrite: [{ dir: '/x', files: ['*.md'] }] }
   assert.throws(() => extraWriteRules(config), /not resolved/)
@@ -548,6 +588,42 @@ test('mcpOAuth is appended, and its store is in the default denyRead', () => {
   const { config } = loadConfig({ srcDir, home, env: {} })
   assert.deepEqual(config.mcpOAuth, [{ url: 'https://a.example/mcp' }])
   assert.ok(config.denyRead.includes('~/.local/state/local-sandbox/mcp-oauth'))
+})
+
+test('an install directory in a place the sandbox writes fails', () => {
+  const home = tmpHome()
+  const install = path.join(home, '.local/share/local-sandbox/cache/x')
+  fs.mkdirSync(install, { recursive: true })
+  fs.copyFileSync(path.join(srcDir, 'config.json'), path.join(install, 'config.json'))
+  assert.throws(() => loadConfig({ srcDir: install, home, env: {} }), /is installed in .*overlaps/)
+  // Through a symlink too.
+  const link = path.join(home, 'link')
+  fs.symlinkSync(install, link)
+  assert.throws(() => loadConfig({ srcDir: link, home, env: {} }), /is installed in .*overlaps/)
+})
+
+test('an install directory in or containing ~/.claude/debug or ~/.npm/_logs fails', () => {
+  for (const rel of ['.npm/_logs/x', '.npm', '.claude']) {
+    const home = tmpHome()
+    const install = path.join(home, rel)
+    fs.mkdirSync(install, { recursive: true })
+    fs.copyFileSync(path.join(srcDir, 'config.json'), path.join(install, 'config.json'))
+    assert.throws(() => loadConfig({ srcDir: install, home, env: {} }), /is installed in .*overlaps/, rel)
+  }
+})
+
+test('extraWrite and the install directory cannot overlap in either direction', () => {
+  const home = tmpHome()
+  const install = path.join(home, 'tools/local-sandbox/v1')
+  fs.mkdirSync(path.join(install, 'lib'), { recursive: true })
+  fs.mkdirSync(path.join(home, 'tools/local-sandbox/v10'))
+  fs.copyFileSync(path.join(srcDir, 'config.json'), path.join(install, 'config.json'))
+  for (const dir of ['~/tools', '~/tools/local-sandbox/v1', '~/tools/local-sandbox/v1/lib']) {
+    writeUser(home, { extraWrite: [{ dir, files: ['*.md'] }] })
+    assert.throws(() => loadConfig({ srcDir: install, home, env: {} }), /is installed in .*overlaps/, dir)
+  }
+  writeUser(home, { extraWrite: [{ dir: '~/tools/local-sandbox/v10', files: ['*.md'] }] })
+  assert.doesNotThrow(() => loadConfig({ srcDir: install, home, env: {} }))
 })
 
 test('the OAuth callback port is opened only when a writeAllow entry has keepAuthorization', () => {

@@ -1,7 +1,6 @@
 #!/bin/bash
 # Shared start-up of sclaude and sbx (outside the sandbox).
 # Usage: start.sh <claude|exec> [-C <dir>] [args...]
-# Runs only from an approved copy under ~/.local/state/local-sandbox/installed/.
 set -euo pipefail
 
 die() {
@@ -13,56 +12,42 @@ mode=$1
 shift
 
 state="$HOME/.local/state/local-sandbox"
+share="$HOME/.local/share/local-sandbox"
 self=$(/bin/realpath "${BASH_SOURCE[0]}") || die "cannot resolve the script path"
-root=$(dirname "$(dirname "$self")")
-installed=$(cd "$state/installed" 2>/dev/null && pwd -P) ||
-  die "no approved copy. Install it with sbx-approve (see local-sandbox/README.md)"
+root=$(/usr/bin/dirname "$(/usr/bin/dirname "$self")")
 
-# 1. The launcher must be an approved copy: installed/<name>/ exactly.
-[ "$(dirname "$root")" = "$installed" ] ||
-  die "$root is not an approved copy under $installed. Run the commands linked from $state/current (see README)"
+# 1. The launcher runs outside the sandbox, so it must not be in a place the
+# sandbox can write. The launcher checks this again with extraWrite, in both
+# directions (lib/config.mjs).
+share_real=$(/bin/realpath "$share" 2>/dev/null) || share_real=$share
+case $root in
+"$share" | "$share"/* | "$share_real" | "$share_real"/* | /tmp/claude | /tmp/claude/* | /private/tmp/claude | /private/tmp/claude/*)
+  die "local-sandbox is installed in $root, which the sandbox can write. Install it elsewhere (see README)" ;;
+esac
 
-# 2. Its files must be its own, not links out of it.
-for f in aqua.yaml config.json lib node_modules package.json; do
-  [ "$(/bin/realpath "$root/$f")" = "$root/$f" ] || die "$root/$f points outside the approved copy"
+# 2. Its files must be its own, not links out of it. Without the jar, srt
+# would look for npm outside the sandbox.
+for f in VERSION config.json lib lib/gh lib/gpg-sign lib/inner.sh lib/pty.node lib/srt-proxy-agent.jar libexec libexec/local-sandbox; do
+  [ -e "$root/$f" ] || die "$root/$f is missing. Install the whole archive (see README)"
+  [ "$(/bin/realpath "$root/$f")" = "$root/$f" ] || die "$root/$f points outside the install directory"
 done
 while IFS= read -r -d '' link; do
-  target=$(/bin/realpath "$link" 2>/dev/null) || die "broken symlink in the approved copy: $link"
+  target=$(/bin/realpath "$link" 2>/dev/null) || die "broken symlink in the install directory: $link"
   case $target in
   "$root"/*) ;;
-  *) die "symlink out of the approved copy: $link" ;;
+  *) die "symlink out of the install directory: $link" ;;
   esac
 done < <(/usr/bin/find "$root" -type l -print0)
 
-share="$HOME/.local/share/local-sandbox"
-
-# 3. node, from PATH without the directories the sandbox writes (the found
-# path is run as it is: aqua's proxy picks the version of the approved
-# aqua.yaml by the name and the cwd).
-node=
-IFS=: read -ra path_dirs <<<"${PATH-}"
-for d in ${path_dirs[@]+"${path_dirs[@]}"}; do
-  case $d in /*) ;; *) continue ;; esac
-  [ -f "$d/node" ] && [ -x "$d/node" ] || continue
-  dir_real=$(/bin/realpath "$d" 2>/dev/null) || continue
-  node_real=$(/bin/realpath "$d/node" 2>/dev/null) || continue
-  ok=1
-  for p in "$dir_real" "$node_real"; do
-    case $p in
-    "$share" | "$share"/* | /tmp/claude | /tmp/claude/* | /private/tmp/claude | /private/tmp/claude/*) ok= ;;
-    esac
-  done
-  if [ -n "$ok" ]; then
-    node=$d/node
-    break
-  fi
-done
-[ -n "$node" ] || die "node is not found in PATH (directories the sandbox writes are skipped)"
+# 3. The executable has the Bun runtime, which reads BUN_* (BUN_OPTIONS can
+# load other code, BUN_CONFIG_VERBOSE_FETCH prints headers).
+unset ${!BUN_@}
+launcher="$root/libexec/local-sandbox"
 
 # The CA certificates of caCerts, for the proxy's upstream TLS and the sandbox.
 # This also checks the config.
 ca="$state/corp-ca.pem"
-(cd "$root" && "$node" lib/collect-ca.mjs "$ca") || exit 1
+(cd "$root" && "$launcher" collect-ca "$ca") || exit 1
 if [ -s "$ca" ]; then
   export NODE_EXTRA_CA_CERTS="$ca"
 else
@@ -91,8 +76,8 @@ else
 fi
 
 # The descriptors this script got from its caller beyond stdio are not passed
-# on: one open on the user's terminal would reach the sandbox (node does not
-# close every one when it starts a process). 255 is the one bash reads this
+# on: one open on the user's terminal would reach the sandbox (the
+# launcher does not close every one when it starts a process). 255 is the one bash reads this
 # script from (close-on-exec): closing it would end the script here.
 # bash 3.2 has no {var}>&-, hence eval.
 for fd_path in /dev/fd/*; do
@@ -108,10 +93,10 @@ export SBX_WORKDIR="$workdir"
 cd "$root"
 case $mode in
 claude)
-  exec "$node" lib/launcher.mjs --mode=claude -- "$@"
+  exec "$launcher" launcher --mode=claude -- "$@"
   ;;
 exec)
-  exec "$node" lib/launcher.mjs --mode=exec -- "$@"
+  exec "$launcher" launcher --mode=exec -- "$@"
   ;;
 *) die "unknown mode: $mode" ;;
 esac

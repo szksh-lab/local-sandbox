@@ -128,6 +128,21 @@ check "caCerts: no duplicate" "" "$(awk "$certs" "$tmp/bundle2" | sort | uniq -d
 check "caCerts: the CA is added" 1 "$(awk "$certs" "$tmp/bundle2" | grep -cxF "$(awk "$certs" "$tmp/ca.pem")")"
 check "caCerts: nothing else is added" "$(($(grep -c 'BEGIN CERTIFICATE' "$tmp/bundle") + 1))" "$(grep -c 'BEGIN CERTIFICATE' "$tmp/bundle2")"
 
+# The output of srt in the launcher's process (its debug log, with the denyRead
+# pattern) has its control characters escaped. macOS only: on Linux the
+# launcher refuses such a pattern. The order (before srt) is in bun test.
+if [ "$os" = Darwin ]; then
+  # JSON's \u001b as it is: not in the format of printf, which newer bash reads.
+  printf '%s\n' '{"denyRead":["~/no\u001b[31mred\u009b2J/*/x"]}' >"$config"
+  run env SRT_DEBUG=1 "$install/bin/sbx" /bin/echo hi >"$tmp/srt-debug.out" 2>"$tmp/srt-debug" || true
+  check "srt output: the command runs" hi "$(cat "$tmp/srt-debug.out")"
+  check "srt output: no raw ESC" 0 "$(LC_ALL=C grep -c $'\x1b' "$tmp/srt-debug" || true)"
+  check "srt output: no raw C1" 0 "$(LC_ALL=C grep -c $'\xc2\x9b' "$tmp/srt-debug" || true)"
+  # Not match: [31m and \x1B are not literal in a regular expression.
+  check "srt output: escaped" yes "$(grep -qF 'no\x1B[31mred\u009B2J' "$tmp/srt-debug" && echo yes || echo no)"
+  rm "$config"
+fi
+
 # sclaude with a fake claude, and a fake token GitHub refuses, which tells that
 # the proxy added it. The second message is what GitHub answers (403) after many
 # bad tokens from one address, as those shared by the runners of GitHub.

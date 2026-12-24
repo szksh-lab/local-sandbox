@@ -65,6 +65,7 @@ function run(script, { foreground = true } = {}) {
   return { stdin, stdout, term, relay, child }
 }
 
+const shq = (v) => `'${v.replaceAll("'", "'\\''")}'`
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const exitOf = (child) => new Promise((resolve) => child.on('exit', resolve))
 
@@ -219,10 +220,13 @@ test('the terminal mode is not changed in the background, where the outer shell 
 })
 
 test('drain waits while output keeps coming, until it is quiet', { skip: process.platform !== 'darwin' }, async () => {
-  // Output every 10 ms for about 100 ms, then nothing.
-  const { stdout, relay, child } = run('for i in 1 2 3 4 5 6 7 8 9 10; do echo "line$i"; /bin/sleep 0.01; done; echo last; sleep 2')
+  // Output every 5 ms for 200 ms, then nothing. A timer of the runtime, not
+  // a process per line: a gap over QUIET_MS would end the drain rightly.
+  const writer = `const t = Date.now(); const i = setInterval(() => { console.log('tick'); if (Date.now() - t > 200) { clearInterval(i); console.log('last') } }, 5)`
+  const { stdout, relay, child } = run(`${shq(process.execPath)} -e ${shq(writer)}; sleep 2`)
   relay.start()
-  await sleep(20)
+  // From the first output on.
+  while (!stdout.text().includes('tick')) await sleep(2)
   const t = Date.now()
   await relay.drain()
   const took = Date.now() - t

@@ -253,7 +253,8 @@ test('inner.sh and reaper.pl end the processes left in the sandbox', { skip: !ma
     const script = [
       `/bin/sleep 60 & echo $! > ${d}/group.pid`,
       `/usr/bin/perl -MPOSIX -e 'fork and exit; POSIX::setsid(); open(my $f, ">", "${d}/setsid.pid"); print $f $$; close $f; sleep 60'`,
-      `/usr/bin/perl -e 'fork and exit; while (1) { my $p = fork; exit 0 if $p; select(undef, undef, undef, 0.001) }'`,
+      // The hopper writes its current pid to hopper.pid each time.
+      `/usr/bin/perl -e 'fork and exit; while (1) { my $p = fork; exit 0 if $p; open(my $f, ">", "${d}/hopper.pid"); print $f $$; close $f; select(undef, undef, undef, 0.001) }'`,
       // fd 3 is not open for the command.
       `{ : >&3; } 2>/dev/null && echo fd3-open || echo fd3-closed`,
       '/bin/sleep 0.3',
@@ -270,8 +271,12 @@ test('inner.sh and reaper.pl end the processes left in the sandbox', { skip: !ma
     assert.match(r.lines[1], /^done [0-9]+$/)
     const pids = ['group', 'setsid'].map((n) => Number(fs.readFileSync(path.join(d, `${n}.pid`), 'utf8')))
     const reaperPid = Number(r.lines[0].split(' ')[1])
+    const hopper = () => fs.readFileSync(path.join(d, 'hopper.pid'), 'utf8')
+    const hopperAtDone = hopper()
     await new Promise((res) => setTimeout(res, 200))
-    for (const pid of [...pids, reaperPid]) assert.ok(!alive(pid), `pid ${pid} still runs`)
+    // The hopper stopped changing its pid, and its last one is gone.
+    assert.equal(hopper(), hopperAtDone)
+    for (const pid of [...pids, Number(hopperAtDone), reaperPid]) assert.ok(!alive(pid), `pid ${pid} still runs`)
     assert.ok(alive(outside.pid))
   } finally {
     outside.kill()

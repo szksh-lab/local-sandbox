@@ -2,11 +2,13 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { execFile } from 'node:child_process'
 import { test } from 'node:test'
 import { staticErrors } from '../lib/config.mjs'
 import {
   CommandValue,
   certificateBlocks,
+  execFailure,
   filteredPath,
   headerLines,
   parseValue,
@@ -143,4 +145,26 @@ test('header lines and certificate blocks are parsed', () => {
   assert.deepEqual(headerLines('A: 1\r\nbad\n B : x:y \n'), [['A', '1'], ['B', 'x:y']])
   const pem = '-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----'
   assert.deepEqual(certificateBlocks(`junk\n${pem}\n-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n${pem}`), [pem, pem])
+})
+
+test('execFailure tells why a command did not end with an exit code', async () => {
+  const errOf = (file, args, opts = {}) =>
+    new Promise((resolve) => {
+      execFile(file, args, { encoding: 'buffer', ...opts }, (err) => resolve(err ?? undefined)).stdin?.end()
+    })
+  const dir = tmp()
+  const noExec = path.join(dir, 'gpg')
+  fs.writeFileSync(noExec, '#!/bin/sh\n', { mode: 0o644 })
+  assert.equal(execFailure(await errOf(noExec, []), noExec), `cannot run ${noExec}: EACCES`)
+  assert.equal(
+    execFailure(await errOf('/bin/sh', ['-c', 'kill -TERM $$']), '/bin/sh'),
+    '/bin/sh was killed by SIGTERM',
+  )
+  assert.equal(
+    execFailure(await errOf('/bin/sh', ['-c', 'head -c 200 /dev/zero'], { maxBuffer: 100 }), '/bin/sh'),
+    '/bin/sh was stopped because its output was too large',
+  )
+  assert.equal(execFailure(await errOf('/bin/sh', ['-c', 'exit 2']), '/bin/sh'), undefined)
+  assert.equal(execFailure(await errOf('/bin/sh', ['-c', 'exit 0']), '/bin/sh'), undefined)
+  assert.equal(execFailure(new Error('x'), '/bin/sh'), '/bin/sh failed')
 })

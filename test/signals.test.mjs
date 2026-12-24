@@ -55,7 +55,8 @@ function runChild(script, lock, onReady) {
       }
     })
     child.on('error', reject)
-    child.on('exit', (code, signal) => resolve({ code, signal, out }))
+    // close, not exit: exit may come before stdout is read to the end.
+    child.on('close', (code, signal) => resolve({ code, signal, out }))
   })
 }
 

@@ -145,7 +145,8 @@ function tmpdir() {
 }
 
 // Runs argv in a sandbox with fd 3 as a socket; resolves to { lines, code }
-// once the process exits and fd 3 closes. send: written to fd 3 after exit.
+// once the process exits and its stdout, stderr, and fd 3 close. send: written
+// to fd 3 after exit.
 function runSandboxed(profile, argv, { env = {}, send } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(sandboxExec, ['-p', profile, ...argv], { env: { PATH: '/usr/bin:/bin', ...env }, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] })
@@ -156,12 +157,18 @@ function runSandboxed(profile, argv, { env = {}, send } = {}) {
     let data = ''
     let code
     let closed = false
+    let stdioClosed = false
     const done = () => {
-      if (code !== undefined && closed) resolve({ lines: data.split('\n').filter(Boolean), code, out, err })
+      if (code !== undefined && closed && stdioClosed) resolve({ lines: data.split('\n').filter(Boolean), code, out, err })
     }
     child.stdio[3].on('data', (d) => (data += d))
     child.stdio[3].on('close', () => {
       closed = true
+      done()
+    })
+    // Bun's close of the child waits for stdout and stderr, but not for fd 3.
+    child.on('close', () => {
+      stdioClosed = true
       done()
     })
     child.on('error', reject)

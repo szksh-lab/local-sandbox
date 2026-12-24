@@ -382,7 +382,7 @@ const end = async (child, relay) => {
   relay.stopInput('exit')
 }
 
-test('after an aborted check, the input is dropped until the terminal answers its query', darwin, async () => {
+test('after an aborted check, the input is dropped until the terminal answers its query', pty, async () => {
   const { stdin, stdout, relay, child, logs } = run(ECHO)
   relay.start()
   const { p, resumed } = await abortedCheck(stdin, stdout, relay)
@@ -406,7 +406,7 @@ test('after an aborted check, the input is dropped until the terminal answers it
   await end(child, relay)
 })
 
-test('a second resume() while waiting after an aborted check changes nothing', darwin, async () => {
+test('a second resume() while waiting after an aborted check changes nothing', pty, async () => {
   const { stdin, stdout, relay, child, logs } = run(ECHO)
   relay.start()
   const { p } = await abortedCheck(stdin, stdout, relay, { timeoutMs: 200 })
@@ -426,7 +426,7 @@ test('a second resume() while waiting after an aborted check changes nothing', d
   await end(child, relay)
 })
 
-test('a check aborted before its query relays the input again at once', darwin, async () => {
+test('a check aborted before its query relays the input again at once', pty, async () => {
   const { stdin, stdout, relay, child, logs } = run(ECHO)
   relay.start()
   await echoReady(stdin, stdout)
@@ -442,7 +442,7 @@ test('a check aborted before its query relays the input again at once', darwin, 
   await end(child, relay)
 })
 
-test('at the deadline after an aborted check, only the answers up to its query are given up', darwin, async () => {
+test('at the deadline after an aborted check, only the answers up to its query are given up', pty, async () => {
   // The command writes a query while the input is dropped.
   const { stdin, stdout, relay, child } = run("stty raw -echo; sleep 0.4; printf '\\033[5n'; exec cat")
   relay.start()
@@ -471,7 +471,7 @@ test('at the deadline after an aborted check, only the answers up to its query a
   await end(child, relay)
 })
 
-test('resume() after the deadline of an aborted check relays at once and gives its answer up', darwin, async () => {
+test('resume() after the deadline of an aborted check relays at once and gives its answer up', pty, async () => {
   const { stdin, stdout, relay, child, logs } = run(ECHO)
   relay.start()
   const ready = await abortedCheck(stdin, stdout, relay, { timeoutMs: 100 })
@@ -494,7 +494,7 @@ test('resume() after the deadline of an aborted check relays at once and gives i
   await end(child, relay)
 })
 
-test('a check while waiting after an aborted one waits for both answers', darwin, async () => {
+test('a check while waiting after an aborted one waits for both answers', pty, async () => {
   const { stdin, stdout, relay, child } = run(ECHO)
   relay.start()
   const { p } = await abortedCheck(stdin, stdout, relay, { timeoutMs: 200 })
@@ -515,7 +515,7 @@ test('a check while waiting after an aborted one waits for both answers', darwin
   await end(child, relay)
 })
 
-test('suspend() while waiting after an aborted check is not undone at the deadline', darwin, async () => {
+test('suspend() while waiting after an aborted check is not undone at the deadline', pty, async () => {
   const { stdin, stdout, relay, child, logs } = run(ECHO)
   relay.start()
   const { p } = await abortedCheck(stdin, stdout, relay, { timeoutMs: 200 })
@@ -530,7 +530,7 @@ test('suspend() while waiting after an aborted check is not undone at the deadli
   await end(child, relay)
 })
 
-test('the end of the input while waiting after an aborted check is not undone at the deadline', darwin, async () => {
+test('the end of the input while waiting after an aborted check is not undone at the deadline', pty, async () => {
   const { stdin, stdout, relay, child, logs } = run(ECHO)
   relay.start()
   const { p } = await abortedCheck(stdin, stdout, relay, { timeoutMs: 200 })
@@ -544,7 +544,7 @@ test('the end of the input while waiting after an aborted check is not undone at
   await end(child, relay)
 })
 
-test('when the command ends while waiting after an aborted check, the check at the end waits for its answer', darwin, async () => {
+test('when the command ends while waiting after an aborted check, the check at the end waits for its answer', pty, async () => {
   const { stdin, stdout, relay, child, logs } = run(ECHO)
   relay.start()
   const { p } = await abortedCheck(stdin, stdout, relay, { timeoutMs: 300 })

@@ -711,7 +711,11 @@ test('PATH directories in which the history let the sandbox create files are ski
   // Below the recorded dir, with the first segments of a longer pattern.
   assert.equal(filteredPath(`${bin}:${d}/safe`, places(notes, ['b*/*'])), `${d}/safe`)
   assert.equal(filteredPath(`${bin}:${d}/safe`, places(notes, ['x/*'])), `${bin}:${d}/safe`)
-  // Patterns matching only below the dir's entries: kept.
+  // Patterns naming only what is below the dir's entries: kept (srt allows
+  // nothing directly in it). No pattern: kept.
+  assert.equal(filteredPath(`${notes}:${d}/safe`, places(notes, ['*/x'])), `${notes}:${d}/safe`)
+  assert.equal(filteredPath(`${bin}:${d}/safe`, places(notes, ['bin/sub/*'])), `${bin}:${d}/safe`)
+  assert.equal(filteredPath(`${bin}:${d}/safe`, places(bin, ['sub/*'])), `${bin}:${d}/safe`)
   assert.equal(filteredPath(`${notes}:${d}/safe`, places(notes, [])), `${notes}:${d}/safe`)
   // ".." after a symlink is taken as the OS takes it: foo/link/.. is bin.
   assert.equal(filteredPath(`${d}/foo/link/..:${d}/safe`, places(bin, ['*.sh'])), `${d}/safe`)

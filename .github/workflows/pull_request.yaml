@@ -9,11 +9,12 @@ jobs:
   status-check:
     runs-on: ubuntu-26.04
     # Not only failure and cancelled: if this job is skipped, it passes.
-    if: always() && needs.test.result != 'success'
+    if: always() && (needs.test.result != 'success' || needs.test-workflow.result != 'success')
     timeout-minutes: 10
     permissions: {}
     needs:
       - test
+      - test-workflow
     steps:
       - run: exit 1
 
@@ -21,3 +22,12 @@ jobs:
     uses: ./.github/workflows/wc_test.yaml
     permissions:
       contents: read
+
+  test-workflow:
+    # renovate-config-validator, ghalint, and typos
+    uses: suzuki-shunsuke/test-workflow/.github/workflows/test.yaml@0b89b9b4314282810bc944364380568708208eaa # v0.0.2
+    with:
+      aqua_version: v2.66.7
+    permissions:
+      contents: read
+      pull-requests: read

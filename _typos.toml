@@ -1,0 +1,4 @@
+[default.extend-words]
+# Names of directories in the tests
+fo = "fo" # C-FO
+caf = "caf" # caf\u00e9

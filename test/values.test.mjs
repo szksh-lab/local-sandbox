@@ -4,7 +4,7 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { rootCertificates } from 'node:tls'
 import { test } from 'node:test'
-import { staticErrors, writablePlaces } from '../lib/config.mjs'
+import { historyPath, staticErrors, writablePlaces } from '../lib/config.mjs'
 import {
   CommandValue,
   GPG_PROGRAM_REGEXP,
@@ -692,21 +692,29 @@ test('runCommand reads the history again for each run', async () => {
   assert.throws(() => runCommand([path.join(d, 'safe/env')], ctx), /cannot use the history/)
 })
 
-test('PATH directories with a place of the history in them are skipped, regular files too', () => {
+test('PATH directories in which the history let the sandbox create files are skipped, whatever is in them', () => {
   const d = tmp()
-  const bin = path.join(d, 'bin')
-  exe(path.join(bin, 'jq'))
+  const notes = path.join(d, 'notes')
+  const bin = path.join(notes, 'bin')
+  fs.mkdirSync(bin, { recursive: true })
   exe(path.join(d, 'safe/tool'))
-  fs.symlinkSync(bin, path.join(d, 'binlink'))
-  const places = (files) => writablePlaces({}, d, { version: 1, extraWrite: [{ dir: bin, files }] })
+  fs.mkdirSync(path.join(d, 'foo'))
+  fs.symlinkSync(path.join(bin, 'sub'), path.join(d, 'foo/link'))
+  fs.mkdirSync(path.join(bin, 'sub'))
+  const places = (dir, files) => writablePlaces({}, d, { version: 1, extraWrite: [{ dir, files }] })
   const logs = []
-  const r = filteredPathInfo(`${bin}:${d}/binlink:${d}/safe`, places(['*']), (m) => logs.push(m))
+  // The recorded dir itself, empty now: the sandbox could create a command there later.
+  const r = filteredPathInfo(`${bin}:${d}/safe`, places(bin, ['*']), (m) => logs.push(m))
   assert.equal(r.path, `${d}/safe`)
-  assert.match(r.skipped[0].reason, new RegExp(`^${bin}/jq is ${bin}/jq, where the sandbox could write before \\(extraWrite dir ${bin}, files \\*\\)`))
-  // Through a symlink to the dir: matched by its real path.
-  assert.equal(r.skipped[1].dir, `${d}/binlink`)
-  assert.equal(logs.length, 2)
-  // Not matching the patterns, or without the history: kept.
-  assert.equal(filteredPath(`${bin}:${d}/safe`, places(['*.md'])), `${bin}:${d}/safe`)
+  assert.equal(r.skipped[0].reason, `${bin} is ${bin}, in which the sandbox could create files before (extraWrite dir ${bin}, files *); move it out of PATH, or if you have checked what is there, remove ${historyPath(d)} to forget the earlier entries`)
+  assert.equal(logs.length, 1)
+  // Below the recorded dir, with the first segments of a longer pattern.
+  assert.equal(filteredPath(`${bin}:${d}/safe`, places(notes, ['b*/*'])), `${d}/safe`)
+  assert.equal(filteredPath(`${bin}:${d}/safe`, places(notes, ['x/*'])), `${bin}:${d}/safe`)
+  // Patterns matching only below the dir's entries: kept.
+  assert.equal(filteredPath(`${notes}:${d}/safe`, places(notes, [])), `${notes}:${d}/safe`)
+  // ".." after a symlink is taken as the OS takes it: foo/link/.. is bin.
+  assert.equal(filteredPath(`${d}/foo/link/..:${d}/safe`, places(bin, ['*.sh'])), `${d}/safe`)
+  // Without the history: kept.
   assert.equal(filteredPath(`${bin}:${d}/safe`, writablePlaces({}, d, { version: 1, extraWrite: [] })), `${bin}:${d}/safe`)
 })

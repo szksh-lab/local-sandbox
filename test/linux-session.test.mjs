@@ -27,12 +27,13 @@ function compiled(name) {
 
 // Runs a command under inner-session (not in a sandbox). Returns the output,
 // the lines on fd 3 and the exit code.
-async function inner(command, { onLine = () => {}, sign = async () => ({}) } = {}) {
+async function inner(command, { onLine = () => {}, sign = async () => ({}), writable = ['/tmp'], stop = () => {} } = {}) {
   const child = spawn(compiled('inner-session'), ['nopty'], { stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'], detached: true })
   let output = ''
   for (const s of [child.stdout, child.stderr]) s.on('data', (d) => (output += d))
   const send = signalSender(child.stdio[3])
-  sendCommand(child.stdio[3], command)
+  sendCommand(child.stdio[3], { writable, argv: command })
+  stop(child)
   serveSigning(child.stdio[4], sign, { maxBytes: 1024 * 1024 })
   const lines = []
   let buf = ''
@@ -76,6 +77,24 @@ test('inner-session signals the command, and tells when it stops and continues',
   assert.deepEqual(r, { code: 5, lines: ['started', `stop ${SIGSTOP}`, 'cont'], output: 'ready\nint\n' })
 })
 
+test('inner-session lets the command write only below the paths given, not to a named pipe elsewhere', { skip }, async () => {
+  const dir = makeTmpdir('write-')
+  fs.mkdirSync(path.join(dir, 'w/a'), { recursive: true })
+  fs.mkdirSync(path.join(dir, 'w/b'))
+  spawnSync('/usr/bin/mkfifo', [path.join(dir, 'fifo')])
+  const script = `cd ${dir}; echo x >w/a/f && mv w/a/f w/b/g && ln w/b/g w/a/h && rm w/b/g && echo x >/dev/null && echo written
+    for f in fifo new; do /bin/sh -c "echo x >$f" 2>/dev/null; echo $?; done; mkdir d 2>/dev/null; echo $?`
+  const r = await inner(['/bin/sh', '-c', script], { writable: [path.join(dir, 'w')] })
+  assert.equal(r.output, 'written\n2\n2\n1\n')
+})
+
+test('inner-session ends when its launcher is gone', { skip }, async () => {
+  // Without the output, which the test waits for.
+  const command = ['/bin/sh', '-c', 'exec sleep 2 >/dev/null 2>&1']
+  assert.equal((await inner(command, { stop: (c) => setTimeout(() => c.stdio[3].destroy(), 200) })).code, 125)
+  assert.equal((await inner(command, { stop: (c) => c.stdio[3].destroy() })).code, 125)
+})
+
 test('the command gets neither socket', { skip }, async () => {
   const { output } = await inner(['/bin/sh', '-c', 'readlink /proc/self/fd/3 /proc/self/fd/4 || true; echo end'])
   assert.equal(output, 'end\n')
@@ -98,7 +117,7 @@ for n in {'x86_64': (248, 249, 250), 'aarch64': (217, 218, 219)}[os.uname().mach
 test('the filter refuses keyrings, and socket pairs that can send elsewhere', { skip: skip || (!fs.existsSync('/usr/bin/python3') && 'needs python3') }, async () => {
   const { output } = await inner(['/usr/bin/python3', '-c', FILTER])
   const calls = process.arch === 'x64' ? [248, 249, 250] : [217, 218, 219]
-  assert.deepEqual(output.trim().split('\n'), ['1 ok', `${1 | 0o2000000} ok`, '2 1', '3 1', '5 1', `${3 | 0o4000} 1`, ...calls.map((n) => `${n} -1 1`)])
+  assert.deepEqual(output.trim().split('\n'), ['1 ok', `${1 | 0o2000000} ok`, '2 1', '3 1', '5 ok', `${3 | 0o4000} 1`, ...calls.map((n) => `${n} -1 1`)])
 })
 
 test('gpg-sign gets its answer through the relay in the sandbox', { skip }, async () => {

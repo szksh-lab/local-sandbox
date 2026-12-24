@@ -403,6 +403,7 @@ sudo apparmor_parser -r /etc/apparmor.d/local-sandbox-bwrap
 ```
 
 - `kernel.apparmor_restrict_unprivileged_userns` can stay on
+- Landlock, which Ubuntu's kernels have on by default, is needed too
 - This weakens a protection of the whole machine: any program can then get a user namespace with privileges in it through `bwrap`, which makes more of the kernel reachable for an attack. Ubuntu restricts them for that reason
 - local-sandbox never changes these settings. If something is missing, `sclaude` and `sbx` say what and exit with 1; they never run the command without a sandbox. They refuse to run as root
 
@@ -427,7 +428,8 @@ sudo apparmor_parser -r /etc/apparmor.d/local-sandbox-bwrap
 
 Remaining risks on Linux only:
 
-- What is mounted outside while the sandbox runs (sshfs, a disk) is seen in it, unless it is below a hidden directory, and can be written if the mount allows it
+- What is mounted outside while the sandbox runs (sshfs, a disk) is seen in it, unless it is below a hidden directory. It cannot be written
+- Named pipes outside that the sandbox sees (in `/tmp`, for one) can be read, which takes what was written for another reader. They cannot be written
 - The files of srt for one start are in `/tmp/local-sandbox-<pid>-<random>/` and can be read in every sandbox of yours, with the key of the CA the proxy uses for that sandbox. No other sandbox trusts that CA
 
 ## Configuration

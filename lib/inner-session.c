@@ -3,14 +3,18 @@
 //   inner-session <pty|nopty>
 //
 // - It adds a seccomp filter to srt's, for itself and everything after it.
+// - It allows writing only below the places the sandbox writes (Landlock). A
+//   read-only mount does not stop writing to a named pipe of a process outside,
+//   and what is mounted outside after the start would be writable.
 // - It runs the program in a process group of its own (the foreground group
 //   in pty mode), so that keys and signals reach the command and not bwrap,
 //   and Ctrl-Z can stop it: this process, in another group of the session,
 //   keeps the group from being orphaned.
-// - fd 3 is a socket to the launcher. It first sends the program and its
-//   arguments, each ended with a NUL: on the command line of bwrap they would
-//   be one argument, quoted several times, which may be 128 KiB at most:
-//     args <number of them> <bytes>
+// - fd 3 is a socket to the launcher. It first sends two lists, the paths to
+//   write below, and the program and its arguments, each item ended with a NUL.
+//   On the command line of bwrap the program and its arguments would be one
+//   argument, quoted several times, which may be 128 KiB at most:
+//     <number of items> <bytes>
 //     <the bytes>
 //   Then it sends signals for the command, which it cannot reach from outside
 //   the PID namespace, one per line:
@@ -25,10 +29,13 @@
 //
 // The command gets neither descriptor. It ends with the program's exit code,
 // or 128 + the signal that ended it.
+#define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
+#include <linux/landlock.h>
 #include <linux/seccomp.h>
 #include <poll.h>
 #include <signal.h>
@@ -39,6 +46,7 @@
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -69,9 +77,11 @@ static void fail(const char *what) {
 // Refuses what srt's filter lets through:
 // - the kernel keyrings: the user's keyring could be linked and read, even
 //   from a new session keyring.
-// - socketpair(AF_UNIX) of other types than SOCK_STREAM: a datagram socket (and
-//   SOCK_RAW, which the kernel makes one) can send to any socket outside by
-//   its path. A stream pair cannot be connected again.
+// - socketpair(AF_UNIX) of other types than SOCK_STREAM and SOCK_SEQPACKET: a
+//   datagram socket (and SOCK_RAW, which the kernel makes one) can send to any
+//   socket outside by its path. The two others cannot be connected again, and
+//   ignore an address to send to. Rust's standard library uses SOCK_SEQPACKET to
+//   start programs (timeout of Ubuntu 26.04).
 // - system calls of another architecture (32-bit, x32), numbered differently.
 static void add_filter(void) {
   struct sock_filter code[] = {
@@ -89,13 +99,14 @@ static void add_filter(void) {
       REFUSE,
       SKIP_UNLESS(SYS_keyctl, 1),
       REFUSE,
-      SKIP_UNLESS(SYS_socketpair, 6),
+      SKIP_UNLESS(SYS_socketpair, 7),
       LOAD(args[0]),
-      SKIP_UNLESS(AF_UNIX, 4),
+      SKIP_UNLESS(AF_UNIX, 5),
       LOAD(args[1]),
       // Without SOCK_NONBLOCK and SOCK_CLOEXEC, as the kernel masks it.
       BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xf),
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SOCK_STREAM, 1, 0),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SOCK_STREAM, 2, 0),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SOCK_SEQPACKET, 1, 0),
       REFUSE,
       ALLOW,
   };
@@ -193,8 +204,8 @@ static void start_signing(void) {
   close(SIGNING);
 }
 
-// The program and its arguments from the launcher, ended with NULL.
-static char **read_args(void) {
+// A list from the launcher, ended with NULL.
+static char **read_list(void) {
   char head[64];
   size_t n = 0;
   for (;;) {
@@ -204,7 +215,7 @@ static char **read_args(void) {
   }
   head[n] = '\0';
   size_t count, len;
-  if (sscanf(head, "args %zu %zu", &count, &len) != 2 || count == 0 || count > len) goto bad;
+  if (sscanf(head, "%zu %zu", &count, &len) != 2 || count == 0 || count > len) goto bad;
   char *buf = malloc(len);
   char **args = calloc(count + 1, sizeof *args);
   if (!buf || !args) fail("malloc");
@@ -218,6 +229,42 @@ static char **read_args(void) {
 bad:
   fprintf(stderr, "sandbox: inner-session: the launcher did not send the command\n");
   exit(125);
+}
+
+#define ON_FILES (LANDLOCK_ACCESS_FS_WRITE_FILE)
+#define ON_DIRS                                                                                                        \
+  (LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_MAKE_CHAR |                     \
+   LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_MAKE_SOCK |                          \
+   LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_BLOCK | LANDLOCK_ACCESS_FS_MAKE_SYM | LANDLOCK_ACCESS_FS_REFER)
+
+static void allow_writing(int ruleset, int fd) {
+  struct stat st;
+  if (fstat(fd, &st) < 0) fail("fstat");
+  struct landlock_path_beneath_attr rule = {.parent_fd = fd, .allowed_access = S_ISDIR(st.st_mode) ? ON_FILES | ON_DIRS : ON_FILES};
+  if (syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &rule, 0) < 0) fail("landlock_add_rule");
+}
+
+// Refuses writing anywhere but below paths, the sandbox's own /dev and /proc,
+// and the terminals the command gets (/dev/stdout opens them again). The mounts
+// stop most of it already.
+static void restrict_writing(char **paths) {
+  struct landlock_ruleset_attr attr = {.handled_access_fs = ON_FILES | ON_DIRS};
+  int ruleset = (int)syscall(SYS_landlock_create_ruleset, &attr, sizeof attr, 0);
+  if (ruleset < 0) fail("Landlock is needed (see \"Linux\" in README)");
+  const char *own[] = {"/dev", "/proc"};
+  for (size_t i = 0; i < 2 || paths[i - 2]; i++) {
+    const char *p = i < 2 ? own[i] : paths[i - 2];
+    int fd = open(p, O_PATH | O_CLOEXEC);
+    if (fd < 0) fail(p);
+    allow_writing(ruleset, fd);
+    close(fd);
+  }
+  for (int fd = 0; fd < 3; fd++) {
+    if (isatty(fd)) allow_writing(ruleset, fd);
+  }
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) fail("PR_SET_NO_NEW_PRIVS");
+  if (syscall(SYS_landlock_restrict_self, ruleset, 0) < 0) fail("landlock_restrict_self");
+  close(ruleset);
 }
 
 static void report(const char *line) {
@@ -240,8 +287,9 @@ int main(int argc, char **argv) {
     return 125;
   }
   int pty = strcmp(argv[1], "pty") == 0;
+  restrict_writing(read_list());
+  char **args = read_list();
   add_filter();
-  char **args = read_args();
   // The command must not control this process (ptrace, /proc/<pid>/fd).
   if (prctl(PR_SET_DUMPABLE, 0) < 0) fail("PR_SET_DUMPABLE");
 
@@ -305,8 +353,10 @@ int main(int argc, char **argv) {
       char c[256];
       ssize_t r = read(CONTROL, c, sizeof c);
       if (r < 0 && errno == EINTR) continue;
-      // The launcher is gone: the kernel ends the sandbox (outer-session).
-      if (r <= 0) fds[1].fd = -1;
+      // The launcher is gone. The kernel ends the sandbox then, but not when
+      // it went while bubblewrap was starting. With this process apply-seccomp
+      // ends, the first one of the PID namespace, and so every other.
+      if (r <= 0) return 125;
       for (ssize_t i = 0; i < r; i++) {
         if (c[i] != '\n') {
           if (n < sizeof line - 1) line[n++] = c[i];

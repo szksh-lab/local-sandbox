@@ -3,8 +3,9 @@
 //   outer-session <launcher pid> <pty|nopty> <program> [args...]
 //
 // The launcher starts this as the leader of a new session, with stdin, stdout
-// and stderr of the command, and fds 3 and 4, the sockets to inner-session
-// (see inner-session.c), which are passed on as they are.
+// and stderr of the command, fds 3 and 4, the sockets to inner-session (see
+// inner-session.c), and fd 5 with the options of bubblewrap (see
+// linux-wrap.mjs), which are passed on as they are.
 //
 // - The kernel kills it when the launcher goes away, even by SIGKILL, and
 //   then the program (bash and bwrap), and with bwrap the whole sandbox.
@@ -187,6 +188,7 @@ int main(int argc, char **argv) {
   }
   close(3);
   close(4);
+  close(5);
   // The read end of the input stays open, to see what the program left in it.
   for (int fd = 1; fd < 3; fd++) {
     if (end[fd] >= 0) close(end[fd]);

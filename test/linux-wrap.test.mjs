@@ -11,7 +11,7 @@ const filesystem = {
 }
 const inner = (apply = APPLY) => `/bin/bash -c ${quote(`{ socat; } &\nSRT_ALLOW_NESTED_USERNS=0 ${apply} /bin/bash -c 'x y'`)}`
 const HEAD = ['--new-session', '--die-with-parent', '--unshare-net', '--setenv', 'A', "it's --unshare-pid"]
-const MOUNTS = ['--ro-bind', '/', '/', '--tmpfs', '/home/u', '--ro-bind', '/home/u/a b', '/home/u/a b']
+const MOUNTS = ['--ro-bind', '/', '/', '--tmpfs', '/home/u', '--ro-bind', '/home/u/a b', '/home/u/a b', '--bind', '/home/u/w', '/home/u/w']
 const TAIL = ['--dev', '/dev', '--unshare-pid', '--unshare-user', '--cap-drop', 'ALL', '--proc', '/proc', '--unsetenv', 'X']
 const command = ({ head = HEAD, mounts = MOUNTS, tail = TAIL, cmd = ['/bin/bash', '-c', inner()], bwrap = '/usr/bin/bwrap' } = {}) =>
   [bwrap, ...head, ...mounts, ...tail, '--', ...cmd].map(quote).join(' ')
@@ -23,18 +23,20 @@ test('splitWords is the inverse of quote', () => {
 })
 
 test('adds the mounts before /dev, the IPC namespace and the directory', () => {
-  assert.deepEqual(completeCommand(command(), opts), [
-    '/usr/bin/bwrap',
+  const r = completeCommand(command(), opts)
+  assert.deepEqual(r.argv, ['/usr/bin/bwrap', '--args', '5', '--', '/bin/bash', '-c', inner()])
+  assert.deepEqual(r.writable, ['/home/u/w'])
+  assert.deepEqual(r.options, [
     ...HEAD,
     ...MOUNTS,
     ...['--dir', '/home/u', '--dir', '/home/u/.config', '--symlink', "/data/it's", '/home/u/repos', '--remount-ro', '/home/u', '--remount-ro', '/run/user'],
     ...TAIL,
-    ...['--unshare-ipc', '--chdir', '/home/u/work', '--', '/bin/bash', '-c', inner()],
+    ...['--unshare-ipc', '--chdir', '/home/u/work'],
   ])
 })
 
 test('no new session with a pty, so that it can be the controlling terminal', () => {
-  const argv = completeCommand(command(), { ...opts, pty: true })
+  const argv = completeCommand(command(), { ...opts, pty: true }).options
   assert.equal(argv.includes('--new-session'), false)
   assert.equal(argv.includes('--die-with-parent'), true)
 })

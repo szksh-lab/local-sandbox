@@ -44,6 +44,33 @@ rm "$config"
 check "linux: many entries in the home directory" "1000 1000" "$(sbx /bin/bash -c 'ls ~ | grep -c an-entry; cat ~/an-entry-with-a-rather-long-name-1000' | xargs)"
 rm "$home"/an-entry-*
 
+# A read-only mount does not stop writing to a named pipe.
+mkfifo "$home/work/fifo"
+timeout 3 cat "$home/work/fifo" >"$tmp/fifo.out" &
+check "linux: a named pipe outside is not written" 1 "$(status sbx /bin/bash -c 'echo x >fifo')"
+wait "$!" || true
+check "linux: nothing came through it" "" "$(cat "$tmp/fifo.out")"
+rm "$home/work/fifo"
+
+# Other users can read command lines: the password of the proxy is not there.
+cat >"$tmp/token" <<'TOKEN'
+#!/bin/bash
+[[ $HTTP_PROXY =~ ://([^@]+)@ ]] && echo "${BASH_REMATCH[1]##*:}"
+sleep 2
+TOKEN
+chmod +x "$tmp/token"
+sbx "$tmp/token" >"$tmp/token.out" &
+pid=$!
+for _ in $(seq 100); do
+  [ -s "$tmp/token.out" ] && break
+  sleep 0.1
+done
+match "linux: the password of the proxy" "^.{16}" "$(cat "$tmp/token.out")"
+check "linux: it is in no command line" 0 "$(cat /proc/[0-9]*/cmdline 2>/dev/null | grep -acFf "$tmp/token.out")"
+wait "$pid"
+
+check "linux: timeout" "hi" "$(sbx /usr/bin/timeout 5 /bin/echo hi 2>&1)"
+
 # Settings that are not supported.
 mkdir -p "$home/notes"
 printf '{"extraWrite":[{"dir":"%s","files":["*.md"]}]}\n' "$home/notes" >"$config"
@@ -64,7 +91,7 @@ check "linux: the output file is not read" 0 "$(grep -c before "$tmp/err" || tru
 match "linux: a directory as the input" "stdin must not be a directory" "$( (cd "$home/work" && env -i HOME="$home" USER="$USER" PATH=/usr/bin:/bin "$install/bin/sbx" /bin/true <"$tmp" 2>&1) || true)"
 
 # shellcheck disable=SC2016
-check "linux: the rest of the input is kept" "a b c" "$(printf '%s\n' a b c >"$tmp/list"; cd "$home/work"; while read -r l; do echo "$l"; env -i HOME="$home" USER="$USER" PATH=/usr/bin:/bin "$install/bin/sbx" /bin/true; done <"$tmp/list" | xargs)"
+check "linux: the rest of the input is kept" "a b c" "$(printf '%s\n' a b c >"$tmp/list"; cd "$home/work" && while read -r l; do echo "$l"; env -i HOME="$home" USER="$USER" PATH=/usr/bin:/bin "$install/bin/sbx" /bin/true; done <"$tmp/list" | xargs)"
 check "linux: long arguments" "2000 it's" "$(sbx /bin/bash -c 'echo "$# $1"' bash "it's" $(seq -f 'src/components/a-file-with-a-long-name-%g.ts' 1999))"
 
 # Kernel objects of the user: keyrings, shared memory, sockets.
@@ -108,9 +135,12 @@ else:
         found.append('shared memory')
     for kind in (socket.SOCK_DGRAM, socket.SOCK_RAW, socket.SOCK_SEQPACKET):
         try:
-            a, _ = socket.socketpair(socket.AF_UNIX, kind)
+            a, b = socket.socketpair(socket.AF_UNIX, kind)
             a.sendto(b'x', sys.argv[2] + '/dgram')
-            found.append('socket')
+            # SOCK_SEQPACKET ignores the address: the other end gets it.
+            b.settimeout(0.5)
+            if kind != socket.SOCK_SEQPACKET or b.recv(10) != b'x':
+                found.append('socket')
         except OSError:
             pass
     print('found', found)
@@ -145,6 +175,22 @@ sleep 1
 check "linux: nothing is left after kill -9" "" "$(pgrep -af "sleep 12[12]\$|/tmp/local-sandbox-$launcher-" || true)"
 sbx /bin/true
 check "linux: its files are removed" "" "$(compgen -G "/tmp/local-sandbox-$launcher-*" || true)"
+
+# The same while the sandbox is starting, when not every process is yet set to
+# end with its parent.
+for i in $(seq 20); do
+  sbx /bin/sleep 123 >/dev/null 2>&1 &
+  for _ in $(seq 1000); do
+    session=$(pgrep -f "^$install/libexec/outer-session .*") && break
+    sleep 0.002
+  done
+  sleep "0.00$((i % 10))"
+  pkill -9 -f "^$install/libexec/local-sandbox launcher .*sleep 123"
+  wait "$!" 2>/dev/null || true
+done
+sleep 1
+check "linux: nothing is left after kill -9 at the start" "" "$(pgrep -af "sleep 123\$|^$install/libexec/" || true)"
+[ -n "$session" ] || echo "note: outer-session was not seen"
 
 # Signing, with a stand-in for gpg.
 mkdir -p "$home/bin2"

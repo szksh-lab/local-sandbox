@@ -199,6 +199,36 @@ test('restore follows ?7 split between chunks, and not one cut off at the end', 
   assert.equal(g.stats().count, 1)
 })
 
+test('autoWrapOff tells whether the last ?7 passed turned auto-wrap off, not removed ones', () => {
+  const f = new TermFilter()
+  assert.equal(f.autoWrapOff, false)
+  f.push(Buffer.from(`${E}[?7l\rspin`))
+  assert.equal(f.autoWrapOff, true)
+  f.push(Buffer.from(`${E}[?7h`))
+  assert.equal(f.autoWrapOff, false)
+  f.push(Buffer.from(`${E}[?7l`))
+  f.push(Buffer.from(`${E}[?7;25h${E}[?07h${E}[7h`))
+  assert.equal(f.autoWrapOff, true)
+  f.end()
+  assert.equal(f.autoWrapOff, true)
+})
+
+test('autoWrapOff follows ?7 split between chunks, and not one cut off at the end', () => {
+  const f = new TermFilter()
+  assert.equal(f.push(Buffer.from(`${E}[?`)).toString(), '')
+  assert.equal(f.push(Buffer.from('7')).toString(), '')
+  assert.equal(f.push(Buffer.from('l')).toString(), `${E}[?7l`)
+  assert.equal(f.autoWrapOff, true)
+  f.push(Buffer.from(`${E}[?7`))
+  f.end()
+  assert.equal(f.autoWrapOff, true)
+
+  const g = new TermFilter()
+  g.push(Buffer.from(`${E}[?7`))
+  g.end()
+  assert.equal(g.autoWrapOff, false)
+})
+
 test('cursorHidden tells whether the last ?25 passed hid the cursor, also split between chunks', () => {
   const f = new TermFilter()
   assert.equal(f.cursorHidden, false)

@@ -411,7 +411,7 @@ sudo apparmor_parser -r /etc/apparmor.d/local-sandbox-bwrap
 
 - What `denyRead` lists is hidden: it looks missing or empty. Also hidden by default are `~/.local/share/keyrings`, `/run/user`, `/media`, and the startup files of bash (`~/.bashrc`, `~/.bash_profile`, `~/.bash_login`, `~/.profile`), which would change the sandbox's PATH
   - The sandbox sees the entries the home directory, and every directory that contains a path to hide or a place the sandbox writes (`~/.config`, `~/.local/share` and so on), had when it started. What is made directly in them later is not seen, and of a file replaced there the old contents are seen, until you start again. Below other directories (`~/repos`) changes are seen at once
-  - This keeps a path in the home directory hidden also when it is made or replaced later. For a file, or a path that does not exist, outside the home directory (or where a symlink in `denyRead` leads there), that is not possible, and the launcher warns
+  - This keeps a path in the home directory hidden also when it is made or replaced later. Outside the home directory (or where a symlink in `denyRead` leads there) only what is there at the start is hidden: if it is replaced while the sandbox runs, or made, the sandbox can read it, and the launcher warns. `/run/user` and `/media` belong to root, so that they are not replaced
   - Each of those entries takes a mount, of which there can be about 3000. If there are more, the launcher refuses to start and names the directories
   - `denyRead` takes paths, not patterns
   - It refuses to start in a directory that is hidden (below `/media`, for one)
@@ -428,7 +428,7 @@ sudo apparmor_parser -r /etc/apparmor.d/local-sandbox-bwrap
 
 Remaining risks on Linux only:
 
-- What is mounted outside while the sandbox runs (sshfs, a disk) is seen in it, unless it is below a hidden directory. It cannot be written
+- What is mounted outside while the sandbox runs (sshfs, a disk) may be seen in it, unless it is below a hidden directory. It cannot be written
 - Named pipes outside that the sandbox sees (in `/tmp`, for one) can be read, which takes what was written for another reader. They cannot be written
 - The files of srt for one start are in `/tmp/local-sandbox-<pid>-<random>/` and can be read in every sandbox of yours, with the key of the CA the proxy uses for that sandbox. No other sandbox trusts that CA
 

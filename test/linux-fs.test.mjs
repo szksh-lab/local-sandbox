@@ -70,14 +70,15 @@ test('a hidden path in a symlinked directory is hidden where it is', () => {
   assert.equal(t.visible('.config/gh'), false)
 })
 
-test('hidden paths leading out of the home directory: a directory is hidden, for others a warning is given', () => {
+test('hidden paths leading out of the home directory: what is there is hidden, and a warning is given', () => {
   const t = setup({ '.aws': { link: '../out/aws' }, '.netrc': { link: '../out/netrc' }, '.kube': { link: '../out/none' } }, { hidden: ['.aws', '.netrc', '.kube'], outside: { aws: { c: 'x' }, netrc: 'x' } })
   assert.deepEqual(t.links, {})
   assert.deepEqual(t.readOnly, ['/out/aws', '~'])
   assert.ok(t.deny.includes('/out/netrc'))
-  assert.equal(t.r.warnings.length, 2)
-  assert.match(t.r.warnings[0], /\.netrc: .*\/out\/netrc is a file outside the home directory.*replaced/)
-  assert.match(t.r.warnings[1], /\.kube: .*\/out\/none does not exist outside the home directory.*made/)
+  assert.equal(t.r.warnings.length, 3)
+  assert.match(t.r.warnings[0], /\.aws: .*\/out\/aws is a directory outside the home directory.*replaced/)
+  assert.match(t.r.warnings[1], /\.netrc: .*\/out\/netrc is a file outside the home directory.*replaced/)
+  assert.match(t.r.warnings[2], /\.kube: .*\/out\/none does not exist outside the home directory.*made/)
 })
 
 test('places written are not covered by a read-only mount of a parent', () => {
@@ -94,11 +95,11 @@ test('a place written through a symlink is written where it is', () => {
   assert.deepEqual(t.links, { '.local': '../out/local' })
 })
 
-test('a hidden path in a place written is covered there, and a missing one is warned about', () => {
+test('a hidden path in a place written is covered there, and warned about', () => {
   const t = setup({ w: { secret: { s: 'x' }, a: 'x' } }, { hidden: ['w/secret', 'w/none'], writable: ['w'] })
   assert.deepEqual(t.readOnly, ['~'])
   assert.ok(t.deny.includes('w/secret'))
-  assert.equal(t.r.warnings.length, 1)
+  assert.equal(t.r.warnings.length, 2)
   assert.equal(t.visible('w/secret/s'), false)
   assert.equal(t.visible('w/a'), true)
 })

@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { test } from 'node:test'
@@ -24,9 +23,10 @@ import {
   startConfigFiles,
   valueSpecErrors,
 } from '../lib/values.mjs'
+import { makeTmpdir } from './tmpdir.mjs'
 
 function tmp() {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-values-')))
+  return fs.realpathSync(makeTmpdir('sbx-values-'))
 }
 
 function exe(p, body = '#!/bin/sh\necho ok\n') {

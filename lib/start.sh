@@ -90,6 +90,19 @@ else
   esac
 fi
 
+# The descriptors this script got from its caller beyond stdio are not passed
+# on: one open on the user's terminal would reach the sandbox (node does not
+# close every one when it starts a process). 255 is the one bash reads this
+# script from (close-on-exec): closing it would end the script here.
+# bash 3.2 has no {var}>&-, hence eval.
+for fd_path in /dev/fd/*; do
+  fd=${fd_path##*/}
+  case $fd in
+  0 | 1 | 2 | 255 | *[!0-9]*) continue ;;
+  esac
+  eval "exec $fd>&-"
+done
+
 # 5. Run the launcher.
 export SBX_WORKDIR="$workdir"
 cd "$root"

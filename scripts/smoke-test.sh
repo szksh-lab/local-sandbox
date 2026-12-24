@@ -125,12 +125,14 @@ set term $spawn_out(slave,name)
 stty rows 33 columns 101 < $term
 send "PS1='outer> '; before=\$(stty -g)\r"
 expect "outer> "
-send "$env(SBX) /bin/bash --norc --noprofile -c 'echo tty=\$(tty); echo size=\$(stty size); read x; echo got:\$x; trap \"echo winch=\\\$(stty size)\" WINCH; trap \"echo int; exit 7\" INT; echo ready; while :; do sleep 0.2; done'\r"
+send "$env(SBX) /bin/bash --norc --noprofile -c 'echo tty=\$(tty); echo size=\$(stty size); read x; echo got:\$x; read -rsn1 k; echo key:\$k; trap \"echo winch=\\\$(stty size)\" WINCH; trap \"echo int; exit 7\" INT; echo ready; while :; do sleep 0.2; done'\r"
 want "pty: starts" {tty=(/dev/ttys[0-9]+)[\r\n]}
 if {$expect_out(1,string) eq $term} { puts "\nRESULT FAIL pty: the user's terminal is in the sandbox"; exit 1 }
 want "pty: window size" {size=33 101[\r\n]}
 send "hello\r"
 want "pty: keys and output" {got:hello[\r\n]}
+send "k"
+want "pty: a key without Enter (raw mode)" {key:k[\r\n]}
 want "pty: ready" {ready[\r\n]}
 stty rows 20 columns 50 < $term
 want "pty: resize" {winch=20 50[\r\n]}
@@ -144,7 +146,7 @@ expect eof
 EOF
 pty_out=$(run /usr/bin/env SBX="$install/bin/sbx" /usr/bin/expect -f "$tmp/pty.exp" 2>&1 || true)
 grep '^RESULT' <<<"$pty_out" | sed 's/^RESULT //' || true
-if [ "$(grep -c '^RESULT ok' <<<"$pty_out")" != 7 ]; then
+if [ "$(grep -c '^RESULT ok' <<<"$pty_out")" != 8 ]; then
   echo "FAIL interactive: [$pty_out]"
   failed=1
 fi

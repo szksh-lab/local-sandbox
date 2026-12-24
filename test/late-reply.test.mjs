@@ -545,7 +545,7 @@ test('the end of the input while waiting after an aborted check is not undone at
 })
 
 test('when the command ends while waiting after an aborted check, the check at the end waits for its answer', darwin, async () => {
-  const { stdin, stdout, relay, child } = run(ECHO)
+  const { stdin, stdout, relay, child, logs } = run(ECHO)
   relay.start()
   const { p } = await abortedCheck(stdin, stdout, relay, { timeoutMs: 300 })
   await p
@@ -556,6 +556,8 @@ test('when the command ends while waiting after an aborted check, the check at t
   // Past the deadline: still dropped, for the check at the end.
   await sleep(350)
   assert.equal(relay.discarding, true)
+  assert.equal(waitLog(logs, WAIT_END).length, 1)
+  assert.match(waitLog(logs, WAIT_END)[0], /the pty ended/)
   const q = relay.confirm({ timeoutMs: 2000 })
   await sleep(10)
   // The answer to the aborted check, then this one's.

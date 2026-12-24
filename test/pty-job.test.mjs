@@ -349,6 +349,101 @@ test('a signal to a command left stopped by SIGSTOP is followed by SIGCONT', asy
   await closed
 })
 
+// The command is continued and stopped again right after the launcher tried
+// to stop and could not (an orphaned process group): the later stop decides,
+// as a stop while draining does. macOS may not tell the continue (no cont line).
+const SIGNAL_NAMES = { [SIGSTOP]: 'SIGSTOP', [SIGTSTP]: 'SIGTSTP' }
+let restopPid = 620
+for (const cont of [true, false]) {
+  for (const first of [SIGSTOP, SIGTSTP]) {
+    for (const second of [SIGSTOP, SIGTSTP]) {
+      const pid = restopPid++
+      test(`a stop right after the launcher could not stop decides: ${SIGNAL_NAMES[first]} then ${SIGNAL_NAMES[second]} (${cont ? 'with' : 'without'} the cont line)`, async () => {
+        let t
+        t = setup({
+          onStopSelf: () => {
+            if (t.stops() !== 1) return
+            if (cont) t.send('cont')
+            t.send(`stop ${second}`)
+          },
+        })
+        t.send(`pid ${pid}`)
+        t.send(`stop ${first}`)
+        await sleep(100)
+        // The launcher tries to stop again for the later stop.
+        assert.equal(t.stops(), 2)
+        // Left stopped for SIGSTOP, continued for SIGTSTP, as for one stop.
+        assert.equal(conts(t.kills, pid), second === SIGSTOP ? 0 : 1)
+        assert.equal(t.relay.calls.at(-1), 'resume')
+        t.events.end()
+        await t.closed
+      })
+    }
+  }
+}
+
+test('only the last of several stops right after the launcher could not stop counts', async () => {
+  let t
+  t = setup({
+    onStopSelf: () => {
+      if (t.stops() !== 1) return
+      t.send('cont')
+      t.send(`stop ${SIGTSTP}`)
+      t.send('cont')
+      t.send(`stop ${SIGSTOP}`)
+    },
+  })
+  t.send('pid 630')
+  t.send(`stop ${SIGTSTP}`)
+  await sleep(100)
+  assert.equal(t.stops(), 2)
+  assert.equal(conts(t.kills, 630), 0)
+  t.events.end()
+  await t.closed
+})
+
+test('the command runs on if it is only continued right after the launcher could not stop', async () => {
+  let t
+  t = setup({
+    onStopSelf: () => t.send('cont'),
+  })
+  t.send('pid 631')
+  t.send(`stop ${SIGSTOP}`)
+  await sleep(100)
+  assert.equal(t.stops(), 1)
+  assert.equal(conts(t.kills, 631), 0)
+  assert.equal(t.relay.calls.at(-1), 'resume')
+  t.events.end()
+  await t.closed
+})
+
+// The launcher stopped, and the command was continued and stopped again
+// before fg: fg continues the command, whichever of the SIGCONT of the
+// launcher and the lines of pty-session comes first.
+for (const sigcontFirst of [false, true]) {
+  test(`fg continues a command stopped again while the launcher was stopped (${sigcontFirst ? 'SIGCONT' : 'the lines'} first)`, async () => {
+    const pid = sigcontFirst ? 633 : 632
+    let t
+    t = setup({
+      onStopSelf: () => {
+        if (t.stops() !== 1) return
+        if (sigcontFirst) t.job.reconcile()
+        t.send('cont')
+        t.send(`stop ${SIGSTOP}`)
+        if (!sigcontFirst) setImmediate(() => t.job.reconcile())
+      },
+    })
+    t.send(`pid ${pid}`)
+    t.send(`stop ${SIGTSTP}`)
+    await sleep(100)
+    assert.equal(t.stops(), 1)
+    assert.deepEqual(t.kills.at(-1), [-pid, 'SIGCONT'])
+    assert.equal(t.relay.calls.at(-1), 'resume')
+    t.events.end()
+    await t.closed
+  })
+}
+
 test('killAll ends the command group and the pty-session group', async () => {
   const { kills, job, send, events, closed } = setup()
   send('pid 607')

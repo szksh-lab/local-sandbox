@@ -165,7 +165,13 @@ test('the launcher does not stop if it was stopped and continued while draining'
 // Ctrl-Z. macOS may not tell the continue (no cont line).
 for (const cont of [true, false]) {
   test(`a stop while draining after another stop stops the launcher (${cont ? 'with' : 'without'} the cont line)`, async () => {
-    const { relay, kills, stops, send, events, closed } = setup({ drainMs: 100 })
+    let atStop
+    const { relay, kills, stops, send, events, closed } = setup({
+      drainMs: 100,
+      onStopSelf: () => {
+        atStop = { calls: [...relay.calls], kills: kills.length }
+      },
+    })
     send('pid 608')
     send('stop 19')
     await sleep(20)
@@ -174,8 +180,7 @@ for (const cont of [true, false]) {
     await sleep(300)
     assert.equal(stops(), 1)
     // Nothing continued the command or relayed the input before the launcher stopped.
-    const stopped = relay.calls.indexOf('drain', relay.calls.indexOf('drain') + 1)
-    assert.deepEqual(relay.calls.slice(0, stopped + 1), ['suspend', 'drain', 'suspend', 'drain'])
+    assert.deepEqual(atStop, { calls: ['suspend', 'drain', 'suspend', 'drain'], kills: 0 })
     // After stopSelf returns (fg), the command continues once.
     assert.deepEqual(kills, [[-608, 'SIGCONT']])
     assert.equal(relay.calls.at(-1), 'resume')

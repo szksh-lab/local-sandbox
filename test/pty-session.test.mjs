@@ -144,7 +144,8 @@ test('pty-session fails without a terminal to take', { skip }, async () => {
   const child = spawn(compiled(), ['/usr/bin/true'], { stdio: ['ignore', 'ignore', 'pipe', 'ignore', 'pipe'], detached: true })
   let err = ''
   child.stderr.on('data', (d) => (err += d))
-  const code = await new Promise((resolve) => child.on('exit', resolve))
+  // close, not exit: exit may come before stderr is read to the end.
+  const code = await new Promise((resolve) => child.on('close', resolve))
   assert.equal(code, 125)
   assert.match(err, /controlling terminal/)
 })

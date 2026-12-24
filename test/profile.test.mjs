@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { appendProfileRules, markerRules, oauthCallbackRules, ptyRules, ttyRules } from '../lib/profile.mjs'
+import { appendProfileRules, markerRules, noTtyRules, oauthCallbackRules, ptyRules, ttyRules } from '../lib/profile.mjs'
 
 const restrictTtys = (wrapped, tty) => appendProfileRules(wrapped, ttyRules(tty), { pty: true })
 
@@ -92,4 +92,25 @@ test('pty rules deny opening the pty by its path, and other terminals', () => {
   // The deny of the pty's path comes after the rule that leaves it out.
   assert.ok(r.indexOf('(deny file-read-data file-write*') > r.indexOf('require-not'))
   assert.throws(() => ptyRules('/dev/ttys0"x'))
+})
+
+test('pty rules leave out every pty given, and deny opening each by its path', () => {
+  const r = ptyRules(['/dev/ttys012', '/dev/ttys013']).join('\n')
+  // One rule denies the other terminals: a terminal is denied only if it is none of them.
+  assert.match(r, /\(require-all \(regex #"\^\/dev\/ttys"\) \(require-not \(literal "\/dev\/ttys012"\)\) \(require-not \(literal "\/dev\/ttys013"\)\)\)/)
+  assert.match(r, /\(deny file-read-data file-write\* \(literal "\/dev\/ttys012"\)\)/)
+  assert.match(r, /\(deny file-read-data file-write\* \(literal "\/dev\/ttys013"\)\)/)
+  assert.match(r, /ioctl-command TIOCSTI/)
+  assert.throws(() => ptyRules(['/dev/ttys012', '/dev/ttys0"x']))
+  assert.throws(() => ptyRules([]))
+})
+
+test('no-tty rules deny every terminal and TIOCSTI', () => {
+  const r = noTtyRules().join('\n')
+  assert.match(r, /\(deny file-read\* file-write\* file-ioctl \(regex #"\^\/dev\/ttys"\)\)/)
+  assert.doesNotMatch(r, /require-not/)
+  assert.match(r, /ioctl-command TIOCSTI/)
+  // It can be appended without srt's pty rules.
+  const out = appendProfileRules(cmd('(version 1)\n(deny default)'), noTtyRules())
+  assert.match(out, /\(regex #"\^\/dev\/ttys"\)\)/)
 })

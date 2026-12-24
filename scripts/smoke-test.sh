@@ -171,12 +171,38 @@ want "pty: Ctrl-C" {int[\r\n]}
 expect "outer> "
 send "echo code=\$? same=\$(\[ \"\$(stty -g)\" = \"\$before\" \] && echo yes || echo no)\r"
 want "pty: exit code and terminal settings" {code=7 same=yes[\r\n]}
+send "$env(SBX) /bin/bash --norc --noprofile -c 'echo started; read x; echo got:\$x; exit 5'\r"
+want "pty: Ctrl-Z starts" {started[\r\n]}
+send "\032"
+want "pty: Ctrl-Z stops the job" {Stopped[^\r\n]*[\r\n]+outer> }
+send "fg\r"
+send "after\r"
+want "pty: fg resumes it with the keys" {got:after[\r\n]}
+expect "outer> "
+send "echo code=\$? same=\$(\[ \"\$(stty -g)\" = \"\$before\" \] && echo yes || echo no)\r"
+want "pty: exit code and terminal settings after Ctrl-Z" {code=5 same=yes[\r\n]}
+# In the background the launcher must neither stop (SIGTTOU) nor put its
+# terminal settings over the outer shell's when it exits.
+send "$env(SBX) /bin/bash --norc --noprofile -c 'echo started; sleep 2; exit 6'\r"
+want "pty: bg starts" {started[\r\n]}
+send "\032"
+expect "outer> "
+send "bg; stty -echo; sleep 6; stty -a | grep -o -- '-echo ' | head -1; stty echo\r"
+want "pty: bg ends with its code, the outer settings kept" {Exit 6[^\r\n]*[\r\n]+(.*[\r\n]+)?-echo }
+expect "outer> "
+send "$env(SBX) /bin/bash --norc --noprofile -c 'echo started; sleep 30'\r"
+want "pty: kill starts" {started[\r\n]}
+send "\032"
+expect "outer> "
+send "kill %1; sleep 3; jobs; echo jobs-done\r"
+want "pty: kill %1 of a stopped job ends it" {Terminated|Exit 143}
+want "pty: no job left" {jobs-done[\r\n]}
 send "exit\r"
 expect eof
 EOF
 pty_out=$(run /usr/bin/env SBX="$install/bin/sbx" /usr/bin/expect -f "$tmp/pty.exp" 2>&1 || true)
 grep '^RESULT' <<<"$pty_out" | sed 's/^RESULT //' || true
-if [ "$(grep -c '^RESULT ok' <<<"$pty_out")" != 8 ]; then
+if [ "$(grep -c '^RESULT ok' <<<"$pty_out")" != 17 ]; then
   echo "FAIL interactive: [$pty_out]"
   failed=1
 fi

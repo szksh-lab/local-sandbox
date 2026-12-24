@@ -24,14 +24,21 @@ test('foregroundOf compares the process group with the terminal foreground group
   assert.equal(foregroundOf('0 0'), false)
 })
 
-// A stand-in for the user's terminal: stdin (setRawMode) and stdout (write, resize).
+// A stand-in for the user's terminal: stdin (setRawMode) and stdout (write,
+// resize). `term` of run(): whether the launcher is in the foreground, and the
+// size the terminal has now (which may differ from stdout's, as after a stop).
 class FakeInput extends EventEmitter {
   raw = []
+  paused = true
   setRawMode(v) {
     this.raw.push(v)
   }
-  pause() {}
-  resume() {}
+  pause() {
+    this.paused = true
+  }
+  resume() {
+    this.paused = false
+  }
 }
 class FakeOutput extends EventEmitter {
   chunks = []
@@ -46,16 +53,20 @@ class FakeOutput extends EventEmitter {
   }
 }
 
-function run(script, { input = [] } = {}) {
+function run(script, { foreground = true } = {}) {
   const native = loadNative(nativePath(srcDir))
   const pty = openPty(native, { cols: 90, rows: 25 })
   const stdin = new FakeInput()
   const stdout = new FakeOutput()
-  const relay = new Relay({ native, master: pty.master, input: stdin, output: stdout })
+  const term = { foreground, size: undefined }
+  const relay = new Relay({ native, master: pty.master, input: stdin, output: stdout, isForeground: () => term.foreground, readSize: () => term.size })
   const child = spawn('/bin/bash', ['-c', script], { stdio: ptyStdio(true, pty.slave), detached: true })
   fs.closeSync(pty.slave)
-  return { stdin, stdout, relay, child }
+  return { stdin, stdout, term, relay, child }
 }
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const exitOf = (child) => new Promise((resolve) => child.on('exit', resolve))
 
 test('relays input and output through a pty that is the controlling terminal', { skip: process.platform !== 'darwin' }, async () => {
   const { stdin, stdout, relay, child } = run('tty >/dev/null && echo tty-ok; [ -t 0 ] && [ -t 1 ] && echo isatty; read x; echo "got:$x"; stty size')
@@ -123,6 +134,101 @@ test('the terminal leaves raw mode when the command lets the pty go but keeps ru
   await new Promise((resolve) => child.on('exit', resolve))
   await relay.close()
   assert.deepEqual(stdin.raw, [true, false])
+})
+
+test('suspend holds the keys and leaves raw mode; resume relays them and the new size', { skip: process.platform !== 'darwin' }, async () => {
+  const { stdin, stdout, term, relay, child } = run('read x; echo "got:$x"; stty size')
+  relay.start()
+  relay.suspend()
+  assert.equal(relay.suspended, true)
+  assert.equal(stdin.paused, true)
+  assert.deepEqual(stdin.raw, [true, false])
+  // No listener: a key now stays in the terminal (for the outer shell).
+  stdin.emit('data', Buffer.from('lost\n'))
+  // The terminal was resized while the launcher was stopped (no resize event).
+  term.size = { columns: 70, rows: 22 }
+  await sleep(100)
+  assert.equal(relay.resume(), true)
+  assert.equal(relay.suspended, false)
+  assert.equal(stdin.paused, false)
+  stdin.emit('data', Buffer.from('kept\n'))
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  const out = stdout.text()
+  assert.match(out, /got:kept/)
+  assert.doesNotMatch(out, /lost/)
+  assert.match(out, /22 70/)
+  assert.deepEqual(stdin.raw, [true, false, true, false])
+})
+
+test('resume twice relays each key once', { skip: process.platform !== 'darwin' }, async () => {
+  const { stdin, stdout, relay, child } = run('read x; echo "got:$x"')
+  relay.start()
+  relay.suspend()
+  assert.equal(relay.resume(), true)
+  assert.equal(relay.resume(), true)
+  stdin.emit('data', Buffer.from('ab\n'))
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  assert.match(stdout.text(), /got:ab\r?\n/)
+})
+
+test('queued keys keep going to the pty while suspended, without reading the terminal', { skip: process.platform !== 'darwin' }, async () => {
+  const { stdin, stdout, relay, child } = run('stty raw -echo; sleep 1; head -c 300000 | wc -c')
+  relay.start()
+  // After stty raw: a line of the cooked mode holds only 1024 bytes.
+  await sleep(200)
+  stdin.emit('data', Buffer.alloc(300000, 'a'))
+  relay.suspend()
+  // The queue flows into the pty, but stdin stays paused.
+  let resumed = false
+  const timer = setInterval(() => (resumed ||= !stdin.paused), 20)
+  await exitOf(child)
+  clearInterval(timer)
+  await relay.waitEnd(1000)
+  await relay.close()
+  assert.equal(resumed, false)
+  assert.match(stdout.text(), /300000/)
+})
+
+test('in the background the relay starts with the input held and the terminal as it is', { skip: process.platform !== 'darwin' }, async () => {
+  const { stdin, stdout, relay, child } = run('read -t 2 x; echo "got:${x:-none}"', { foreground: false })
+  relay.start()
+  assert.equal(relay.suspended, true)
+  assert.equal(stdin.paused, true)
+  // resume() needs the foreground.
+  assert.equal(relay.resume(), false)
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  assert.match(stdout.text(), /got:none/)
+  assert.deepEqual(stdin.raw, [])
+})
+
+test('the terminal mode is not changed in the background, where the outer shell has it', { skip: process.platform !== 'darwin' }, async () => {
+  const { stdin, term, relay, child } = run('sleep 0.3')
+  relay.start()
+  term.foreground = false
+  relay.suspend()
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  assert.deepEqual(stdin.raw, [true])
+})
+
+test('drain waits until the output is quiet, at most a moment', { skip: process.platform !== 'darwin' }, async () => {
+  const { stdout, relay, child } = run('echo first; sleep 0.05; echo second; sleep 2')
+  relay.start()
+  await sleep(10)
+  const t = Date.now()
+  await relay.drain()
+  assert.ok(Date.now() - t <= 400)
+  child.kill('SIGKILL')
+  await exitOf(child)
+  await relay.close()
+  assert.match(stdout.text(), /first/)
 })
 
 test('nonPtyPlan gives /dev/null for a terminal stdin and output ptys for terminal outputs', () => {

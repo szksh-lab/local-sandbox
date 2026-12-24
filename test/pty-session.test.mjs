@@ -3,10 +3,9 @@ import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
-import tty from 'node:tty'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { loadNative, openPty } from '../lib/pty.mjs'
+import { loadNative, nativePath, openPty } from '../lib/pty.mjs'
 import { makeTmpdir } from './tmpdir.mjs'
 
 const srcDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
@@ -24,19 +23,36 @@ function compiled() {
 }
 
 // Runs `bash -c script` under pty-session on a new pty, as the launcher does.
-// Returns the events (lines of fd 3), the output of the pty, and the exit code.
+// Returns the events (lines of fd 4), the output of the pty, and the exit code.
+// fd 3 stands for the socket to the cleanup process.
 function run(script, { onEvent = () => {} } = {}) {
-  const native = loadNative(srcDir)
+  const native = loadNative(nativePath(srcDir))
   const pty = openPty(native, { cols: 80, rows: 24 })
-  const child = spawn(compiled(), ['/bin/bash', '-c', script], { stdio: [pty.slave, pty.slave, pty.slave, 'pipe'], detached: true })
+  const child = spawn(compiled(), ['/bin/bash', '-c', script], { stdio: [pty.slave, pty.slave, pty.slave, 'pipe', 'pipe'], detached: true })
   fs.closeSync(pty.slave)
-  const master = new tty.ReadStream(pty.master, { allowHalfOpen: true })
+  // fs.read: Bun's tty.ReadStream closes itself on the first EAGAIN.
   let output = ''
-  master.on('data', (d) => (output += d))
-  master.on('error', () => {})
+  let closed = false
+  const buf = Buffer.alloc(4096)
+  const read = () => {
+    if (closed) return
+    fs.read(pty.master, buf, 0, buf.length, null, (err, n) => {
+      if (closed) return
+      if (err?.code === 'EAGAIN') return setTimeout(read, 5)
+      if (err || n === 0) return
+      output += buf.subarray(0, n).toString()
+      read()
+    })
+  }
+  read()
+  // The helper's copy of fd 3 is closed: only the program's is left.
+  const reaperEnd = new Promise((resolve) => {
+    child.stdio[3].on('data', () => {})
+    child.stdio[3].on('close', resolve)
+  })
   const events = []
   const lines = new Promise((resolve) => {
-    const rl = createInterface({ input: child.stdio[3] })
+    const rl = createInterface({ input: child.stdio[4] })
     rl.on('line', (line) => {
       events.push(line)
       onEvent(line, child)
@@ -48,8 +64,12 @@ function run(script, { onEvent = () => {} } = {}) {
     result: (async () => {
       const exit = await done
       await lines
+      await reaperEnd
       await new Promise((resolve) => setTimeout(resolve, 100))
-      master.destroy()
+      closed = true
+      try {
+        fs.closeSync(pty.master)
+      } catch {}
       return { ...exit, events, output }
     })(),
   }
@@ -69,15 +89,16 @@ test('pty-session ends with 128 + the signal that ended the program', { skip }, 
   assert.equal(r.signal, null)
 })
 
-test('the program leads the foreground group of the pty, and fd 3 is closed in it', { skip }, async () => {
-  const { result } = run('echo "pid=$$ $(ps -o pgid=,tpgid= -p $$)"; [ -e /dev/fd/3 ] && echo fd3-open || echo fd3-closed')
+test('the program leads the foreground group of the pty, gets fd 3 but not fd 4', { skip }, async () => {
+  const { result } = run('echo "pid=$$ $(ps -o pgid=,tpgid= -p $$)"; { : >&3; } 2>/dev/null && echo fd3-open; { : >&4; } 2>/dev/null || echo fd4-closed')
   const r = await result
   assert.equal(r.code, 0)
   const pid = Number(/^pid ([0-9]+)$/.exec(r.events[0])[1])
   const m = /pid=([0-9]+)\s+([0-9]+)\s+([0-9]+)/.exec(r.output)
   assert.ok(m, r.output)
   assert.deepEqual([Number(m[1]), Number(m[2]), Number(m[3])], [pid, pid, pid])
-  assert.match(r.output, /fd3-closed/)
+  assert.match(r.output, /fd3-open/)
+  assert.match(r.output, /fd4-closed/)
 })
 
 test('SIGTSTP to the group stops the program (its group is not orphaned), and SIGCONT continues it', { skip }, async () => {
@@ -102,7 +123,7 @@ test('SIGTSTP to the group stops the program (its group is not orphaned), and SI
 })
 
 test('pty-session fails without a terminal to take', { skip }, async () => {
-  const child = spawn(compiled(), ['/usr/bin/true'], { stdio: ['ignore', 'ignore', 'pipe', 'pipe'], detached: true })
+  const child = spawn(compiled(), ['/usr/bin/true'], { stdio: ['ignore', 'ignore', 'pipe', 'ignore', 'pipe'], detached: true })
   let err = ''
   child.stderr.on('data', (d) => (err += d))
   const code = await new Promise((resolve) => child.on('exit', resolve))

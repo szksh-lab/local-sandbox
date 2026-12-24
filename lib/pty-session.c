@@ -2,7 +2,10 @@
 //
 //   pty-session <program> [args...]
 //
-// stdin, stdout and stderr are the pty; fd 3 is a pipe to the launcher.
+// stdin, stdout and stderr are the pty; fd 4 is a pipe to the launcher. fd 3
+// (the socket to the cleanup process, see reaper.mjs) is passed on to the
+// program as it is, and closed in this process: the launcher sees the socket
+// close when the cleanup process ends.
 //
 // The launcher starts this as the leader of a new session. It makes the pty
 // its controlling terminal and runs the program as its child in a process
@@ -11,7 +14,7 @@
 // Ctrl-Z (SIGTSTP) can stop it. The kernel ignores stop signals sent to an
 // orphaned group, which the program's group would be if it led the session.
 //
-// It tells the launcher on fd 3, one line each:
+// It tells the launcher on fd 4, one line each:
 //   pid <pid>       the program started (its pid is its process group)
 //   stop <signal>   the program stopped
 //   cont            the program continued (macOS does not always tell it:
@@ -27,7 +30,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define EVENTS 3
+#define REAPER 3
+#define EVENTS 4
 
 static void report(const char *line) {
   // The launcher may be gone: the line is lost, and nothing else changes.
@@ -71,6 +75,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "pty-session: cannot run %s: %s\n", argv[1], strerror(errno));
     _exit(127);
   }
+  close(REAPER);
   if (setpgid(child, child) < 0 && errno != EACCES) fail("setpgid");
   if (tcsetpgrp(STDIN_FILENO, child) < 0) fail("cannot give the pty to the program");
   // The program has the foreground: keys no longer reach this process.

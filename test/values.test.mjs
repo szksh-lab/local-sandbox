@@ -4,7 +4,7 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { rootCertificates } from 'node:tls'
 import { test } from 'node:test'
-import { staticErrors } from '../lib/config.mjs'
+import { staticErrors, writablePlaces } from '../lib/config.mjs'
 import {
   CommandValue,
   GPG_PROGRAM_REGEXP,
@@ -519,4 +519,41 @@ test('caCerts leave out duplicates and the standard roots', async () => {
   assert.deepEqual(await collect(write('4.pem', rootCertificates[0], a, rootCertificates.at(-1))), [a])
   assert.deepEqual(await collect(write('5.pem', ...rootCertificates)), [])
   assert.deepEqual(logs, [])
+})
+
+test('the checks of commands and files see the places of the history', async () => {
+  const d = tmp()
+  const notes = path.join(d, 'notes')
+  exe(path.join(notes, 'bin/tool'), '#!/bin/sh\necho old\n')
+  exe(path.join(d, 'safe/tool'), '#!/bin/sh\necho safe\n')
+  fs.writeFileSync(path.join(notes, 'cfg'), '')
+  const history = { version: 1, extraWrite: [{ dir: notes, files: ['*'] }] }
+  const places = writablePlaces({}, d, history)
+  assert.match(linkChainError(path.join(notes, 'bin/tool'), places), /goes through .*\/notes\/bin, where the sandbox could write before \(extraWrite dir .*\/notes, files \*\)/)
+  assert.match(configFileError(path.join(notes, 'cfg'), places), /where the sandbox could write before/)
+  assert.equal(filteredPath(`${notes}/bin:${d}/safe`, places), `${d}/safe`)
+  assert.equal(resolveCommand('tool', { pathEnv: `${notes}/bin:${d}/safe`, roots: places, home: d }), path.join(d, 'safe/tool'))
+  const logs = []
+  fs.writeFileSync(path.join(notes, 'ca.pem'), '')
+  await collectCaCerts({ caCerts: [{ path: path.join(notes, 'ca.pem') }] }, { roots: places, home: d, log: (m) => logs.push(m) })
+  assert.match(logs[0], /caCerts\[0\]: .*where the sandbox could write before/)
+})
+
+test('runCommand reads the history again for each run', async () => {
+  const d = tmp()
+  const notes = path.join(d, 'notes')
+  exe(path.join(notes, 'bin/tool'), '#!/bin/sh\nprintf "%s" "$PATH"\n')
+  exe(path.join(d, 'safe/env'), '#!/bin/sh\n')
+  let history = { version: 1, extraWrite: [] }
+  const ctx = { pathEnv: `${notes}/bin:${d}/safe`, roots: writablePlaces({}, d, history), readHistory: () => history, home: d, cwd: d, env: {} }
+  assert.equal(await runCommand(['tool'], ctx), `${notes}/bin:${d}/safe`)
+  // An entry added since the start: the command and the PATH of the child.
+  history = { version: 1, extraWrite: [{ dir: notes, files: ['bin'] }] }
+  assert.throws(() => runCommand(['tool'], ctx), /not found in PATH/)
+  assert.throws(() => runCommand([path.join(notes, 'bin/tool')], ctx), /where the sandbox could write before/)
+  // The history cannot be read: this run fails.
+  ctx.readHistory = () => {
+    throw new Error('cannot use the history')
+  }
+  assert.throws(() => runCommand([path.join(d, 'safe/env')], ctx), /cannot use the history/)
 })

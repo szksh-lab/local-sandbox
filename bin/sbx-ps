@@ -82,7 +82,10 @@ if [ "$(/usr/bin/uname -s)" = Linux ]; then
   # process of the PID namespace.
   roots=()
   while read -r pid; do
-    [ -n "$pid" ] && [ "$(/usr/bin/readlink "/proc/$pid/exe" 2>/dev/null)" = /usr/bin/bwrap ] || continue
+    [ -n "$pid" ] || continue
+    exe=$(/usr/bin/readlink "/proc/$pid/exe" 2>/dev/null) || continue
+    # The latter after an update of bubblewrap.
+    [ "$exe" = /usr/bin/bwrap ] || [ "$exe" = '/usr/bin/bwrap (deleted)' ] || continue
     vars=$( { /usr/bin/tr '\0\n' '\n ' <"/proc/$pid/environ"; } 2>/dev/null) || continue
     [[ $'\n'$vars$'\n' == *$'\nLOCAL_SANDBOX=1\n'* ]] || continue
     version=unknown

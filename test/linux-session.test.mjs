@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { serveSigning, signalSender } from '../lib/linux-channel.mjs'
+import { sendCommand, serveSigning, signalSender } from '../lib/linux-channel.mjs'
 import { loadNative, nativePath, openPty } from '../lib/pty.mjs'
 import { makeTmpdir } from './tmpdir.mjs'
 
@@ -28,10 +28,11 @@ function compiled(name) {
 // Runs a command under inner-session (not in a sandbox). Returns the output,
 // the lines on fd 3 and the exit code.
 async function inner(command, { onLine = () => {}, sign = async () => ({}) } = {}) {
-  const child = spawn(compiled('inner-session'), ['nopty', ...command], { stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'], detached: true })
+  const child = spawn(compiled('inner-session'), ['nopty'], { stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'], detached: true })
   let output = ''
   for (const s of [child.stdout, child.stderr]) s.on('data', (d) => (output += d))
   const send = signalSender(child.stdio[3])
+  sendCommand(child.stdio[3], command)
   serveSigning(child.stdio[4], sign, { maxBytes: 1024 * 1024 })
   const lines = []
   let buf = ''
@@ -53,6 +54,12 @@ test('inner-session passes the exit code, or 128 + the signal', { skip }, async 
   assert.deepEqual(await inner(['/bin/sh', '-c', 'exit 7']), { code: 7, lines: ['started'], output: '' })
   assert.equal((await inner(['/bin/sh', '-c', 'kill -TERM $$'])).code, 143)
   assert.equal((await inner(['/nonexistent'])).code, 127)
+})
+
+test('inner-session gets long arguments as they are', { skip }, async () => {
+  const args = ["it's \"b\"\n", '', '日本', ...Array(20000).fill('src/components/file.ts')]
+  const r = await inner(['/bin/bash', '-c', 'printf "%s|" "${@:1:3}"; echo "$#"', 'bash', ...args])
+  assert.deepEqual([r.code, r.output], [0, `it's "b"\n||日本|${args.length}\n`])
 })
 
 test('inner-session signals the command, and tells when it stops and continues', { skip }, async () => {
@@ -124,6 +131,31 @@ test('outer-session gives pipes for files, and the files get everything in order
   const lines = fs.readFileSync(at('out'), 'utf8').split('\n')
   assert.deepEqual(lines.slice(0, 8), ['before', 'input', 'o1', 'e1', 'o2', 'e2', 'o3', 'e3'])
   assert.equal(lines.at(-2), '20000')
+})
+
+test('outer-session leaves the rest of the input for the next reader', { skip }, async () => {
+  const file = path.join(makeTmpdir('outer-'), 'in')
+  fs.writeFileSync(file, `a\nb\n${'x'.repeat(300000)}`)
+  const fd = fs.openSync(file, 'r')
+  const stdio = [fd, 'pipe', 'pipe']
+  const rest = Buffer.alloc(2)
+  await outer('sleep 0.1', { stdio })
+  // bash reads a line from a pipe byte by byte.
+  assert.equal((await outer('read -r l; echo "$l"', { stdio })).output, 'a\n')
+  fs.readSync(fd, rest)
+  assert.equal(rest.toString(), 'b\n')
+  assert.equal((await outer('head -c 200000 >/dev/null; exec cat | wc -c', { stdio })).output.trim(), '100000')
+  assert.equal((await outer('exec <&-; exit 3', { stdio })).code, 3)
+  fs.closeSync(fd)
+})
+
+test('outer-session tells that a file could not be written, and does not end with 0', { skip }, async () => {
+  const script = 'ulimit -f 1; trap "" XFSZ; exec "$0" "$PPID" nopty /bin/bash -c "head -c 40000 /dev/zero; exit $2" 3<&0 4<&0 >"$1"'
+  const run = (code) => spawnSync('/bin/bash', ['-c', script, compiled('outer-session'), path.join(makeTmpdir('outer-'), 'out'), String(code)], { encoding: 'utf8' })
+  for (const [code, want] of [[0, 1], [5, 5]]) {
+    const r = run(code)
+    assert.deepEqual([r.status, r.stderr], [want, 'sandbox: writing the redirected file: File too large\n'])
+  }
 })
 
 test('outer-session waits for what its program leaves', { skip }, async () => {

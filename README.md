@@ -414,7 +414,7 @@ sudo apparmor_parser -r /etc/apparmor.d/local-sandbox-bwrap
   - Each of those entries takes a mount, of which there can be about 3000. If there are more, the launcher refuses to start and names the directories
   - `denyRead` takes paths, not patterns
   - It refuses to start in a directory that is hidden (below `/media`, for one)
-- Files given as stdin, stdout and stderr (`sbx cmd <in >out`) are relayed through pipes, because the sandbox could open them again and write the input, or read what the output file had. The command cannot seek in them. A directory is refused
+- Files given as stdin, stdout and stderr (`sbx cmd <in >out`) are relayed through pipes, because the sandbox could open them again and write the input, or read what the output file had. The command cannot seek in them. If a file cannot be written (a full disk), `sbx` says so, and exits with 1 if the command succeeded. What the command left in the pipe of the input can still be read from the file by the next command (`while read -r l; do sbx ...; done <list`). A directory is refused
 - Terminals can be opened in the sandbox (`script`, tests using a pty). They are its own. In pty mode `tty` prints `/dev/console`
 - localhost is the sandbox's own: a server started in the sandbox can be reached from the same sandbox, and nothing outside can be reached or reaches in
 - Unix sockets cannot be used (ssh-agent, docker, D-Bus), nor can the kernel's keyrings

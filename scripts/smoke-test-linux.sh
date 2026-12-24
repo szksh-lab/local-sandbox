@@ -63,6 +63,10 @@ check "linux: redirected output" "before input 20000 20002" "$(head -2 "$tmp/out
 check "linux: the output file is not read" 0 "$(grep -c before "$tmp/err" || true)"
 match "linux: a directory as the input" "stdin must not be a directory" "$( (cd "$home/work" && env -i HOME="$home" USER="$USER" PATH=/usr/bin:/bin "$install/bin/sbx" /bin/true <"$tmp" 2>&1) || true)"
 
+# shellcheck disable=SC2016
+check "linux: the rest of the input is kept" "a b c" "$(printf '%s\n' a b c >"$tmp/list"; cd "$home/work"; while read -r l; do echo "$l"; env -i HOME="$home" USER="$USER" PATH=/usr/bin:/bin "$install/bin/sbx" /bin/true; done <"$tmp/list" | xargs)"
+check "linux: long arguments" "2000 it's" "$(sbx /bin/bash -c 'echo "$# $1"' bash "it's" $(seq -f 'src/components/a-file-with-a-long-name-%g.ts' 1999))"
+
 # Kernel objects of the user: keyrings, shared memory, sockets.
 cat >"$tmp/kernel.py" <<'PY'
 import ctypes, os, socket, subprocess, sys

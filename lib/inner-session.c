@@ -1,14 +1,19 @@
 // Linux: the first process of the command inside the sandbox.
 //
-//   inner-session <pty|nopty> <program> [args...]
+//   inner-session <pty|nopty>
 //
 // - It adds a seccomp filter to srt's, for itself and everything after it.
 // - It runs the program in a process group of its own (the foreground group
 //   in pty mode), so that keys and signals reach the command and not bwrap,
 //   and Ctrl-Z can stop it: this process, in another group of the session,
 //   keeps the group from being orphaned.
-// - fd 3 is a socket to the launcher. It sends signals for the command, which
-//   it cannot reach from outside the PID namespace, one per line:
+// - fd 3 is a socket to the launcher. It first sends the program and its
+//   arguments, each ended with a NUL: on the command line of bwrap they would
+//   be one argument, quoted several times, which may be 128 KiB at most:
+//     args <number of them> <bytes>
+//     <the bytes>
+//   Then it sends signals for the command, which it cannot reach from outside
+//   the PID namespace, one per line:
 //     sig <number>
 //   and is told, one per line:
 //     started, stop <signal>, cont
@@ -188,6 +193,33 @@ static void start_signing(void) {
   close(SIGNING);
 }
 
+// The program and its arguments from the launcher, ended with NULL.
+static char **read_args(void) {
+  char head[64];
+  size_t n = 0;
+  for (;;) {
+    if (n == sizeof head || read_all(CONTROL, head + n, 1) < 0) goto bad;
+    if (head[n] == '\n') break;
+    n++;
+  }
+  head[n] = '\0';
+  size_t count, len;
+  if (sscanf(head, "args %zu %zu", &count, &len) != 2 || count == 0 || count > len) goto bad;
+  char *buf = malloc(len);
+  char **args = calloc(count + 1, sizeof *args);
+  if (!buf || !args) fail("malloc");
+  if (read_all(CONTROL, buf, len) < 0 || buf[len - 1] != '\0') goto bad;
+  size_t i = 0;
+  for (char *p = buf; p < buf + len; p += strlen(p) + 1) {
+    if (i == count) goto bad;
+    args[i++] = p;
+  }
+  if (i == count) return args;
+bad:
+  fprintf(stderr, "sandbox: inner-session: the launcher did not send the command\n");
+  exit(125);
+}
+
 static void report(const char *line) {
   // The launcher may be gone: the line is lost, and nothing else changes.
   write_all(CONTROL, line, strlen(line));
@@ -203,12 +235,13 @@ static int passed_on(int sig) {
 }
 
 int main(int argc, char **argv) {
-  if (argc < 3 || (strcmp(argv[1], "pty") != 0 && strcmp(argv[1], "nopty") != 0)) {
-    fprintf(stderr, "usage: inner-session <pty|nopty> <program> [args...]\n");
+  if (argc != 2 || (strcmp(argv[1], "pty") != 0 && strcmp(argv[1], "nopty") != 0)) {
+    fprintf(stderr, "usage: inner-session <pty|nopty>\n");
     return 125;
   }
   int pty = strcmp(argv[1], "pty") == 0;
   add_filter();
+  char **args = read_args();
   // The command must not control this process (ptrace, /proc/<pid>/fd).
   if (prctl(PR_SET_DUMPABLE, 0) < 0) fail("PR_SET_DUMPABLE");
 
@@ -234,8 +267,8 @@ int main(int argc, char **argv) {
     close(CONTROL);
     for (size_t i = 0; i < n_ignored; i++) signal(ignored[i], SIG_DFL);
     sigprocmask(SIG_UNBLOCK, &chld, NULL);
-    execv(argv[2], argv + 2);
-    fprintf(stderr, "sandbox: cannot run %s: %s\n", argv[2], strerror(errno));
+    execv(args[0], args);
+    fprintf(stderr, "sandbox: cannot run %s: %s\n", args[0], strerror(errno));
     _exit(127);
   }
   // EACCES: the child has exec'd (it did setpgid itself). ESRCH: it has

@@ -162,36 +162,122 @@ test('sequences split between chunks are joined, and nothing of them is written 
   assert.equal(f.push(Buffer.from('\\d')).toString(), 'd')
 })
 
-test('autoWrapOff tells whether the last ?7 passed turned auto-wrap off', () => {
+// What restore() gives: the bytes written and the names of the states.
+function restored(f) {
+  const { bytes, restored } = f.restore()
+  return [bytes.toString('latin1'), restored]
+}
+
+test('restore sets back auto-wrap when the last ?7 passed turned it off', () => {
   const f = new TermFilter()
-  assert.equal(f.autoWrapOff, false)
+  assert.deepEqual(restored(f), ['', []])
   f.push(Buffer.from(`${E}[?7l\rspin`))
-  assert.equal(f.autoWrapOff, true)
   f.push(Buffer.from(`${E}[?7h`))
-  assert.equal(f.autoWrapOff, false)
+  assert.deepEqual(restored(f), ['', []])
   f.push(Buffer.from(`${E}[?7l`))
   // Removed sequences change nothing.
   f.push(Buffer.from(`${E}[?7;25h${E}[?07h${E}[7h`))
-  assert.equal(f.autoWrapOff, true)
   f.end()
-  assert.equal(f.autoWrapOff, true)
+  assert.deepEqual(restored(f), [`${E}[?7h`, ['autowrap']])
+  // Once restored, the states are the defaults.
+  assert.deepEqual(restored(f), ['', []])
 })
 
-test('autoWrapOff follows ?7 split between chunks, and not one cut off at the end', () => {
+test('restore follows ?7 split between chunks, and not one cut off at the end', () => {
   const f = new TermFilter()
   assert.equal(f.push(Buffer.from(`${E}[?`)).toString(), '')
   assert.equal(f.push(Buffer.from('7')).toString(), '')
   assert.equal(f.push(Buffer.from('l')).toString(), `${E}[?7l`)
-  assert.equal(f.autoWrapOff, true)
   assert.equal(f.push(Buffer.from(`${E}[?7`)).toString(), '')
   f.end()
-  assert.equal(f.autoWrapOff, true)
+  assert.deepEqual(restored(f), [`${E}[?7h`, ['autowrap']])
 
   const g = new TermFilter()
   g.push(Buffer.from(`${E}[?7`))
   g.end()
-  assert.equal(g.autoWrapOff, false)
+  assert.deepEqual(restored(g), ['', []])
   assert.equal(g.stats().count, 1)
+})
+
+test('restore sets back the attributes unless an SGR passed last resets them all', () => {
+  for (const [s, changed] of [
+    [`${E}[31m`, true],
+    [`${E}[0;31m`, true],
+    // Reset in effect, but taken as changed: restoring once more does no harm.
+    [`${E}[31;0m`, true],
+    [`${E}[4:0m`, true],
+    [`${E}[8m`, true],
+    [`${E}[31m${E}[m`, false],
+    [`${E}[31m${E}[0m`, false],
+    [`${E}[31m${E}[0;00m`, false],
+    [`${E}[31m${E}[;m`, false],
+  ]) {
+    const f = new TermFilter()
+    f.push(Buffer.from(s))
+    assert.deepEqual(restored(f), changed ? [`${E}[0m`, ['sgr']] : ['', []], s)
+  }
+})
+
+test('restore shows the cursor hidden by the last ?25 passed', () => {
+  const f = new TermFilter()
+  f.push(Buffer.from(`${E}[?25l`))
+  assert.deepEqual(restored(f), [`${E}[?25h`, ['cursor']])
+  f.push(Buffer.from(`${E}[?25l${E}[?25h`))
+  assert.deepEqual(restored(f), ['', []])
+})
+
+test('restore sets back G0 to ASCII, and leaves G1 alone', () => {
+  const f = new TermFilter()
+  f.push(Buffer.from(`${E}(0qqq`))
+  assert.deepEqual(restored(f), [`${E}(B`, ['charset']])
+  f.push(Buffer.from(`${E}(0${E}(B`))
+  assert.deepEqual(restored(f), ['', []])
+  // SO, which would use G1, is removed.
+  f.push(Buffer.from(`${E})0\x0e`))
+  assert.deepEqual(restored(f), ['', []])
+  f.push(Buffer.from(`${E}(A`))
+  assert.deepEqual(restored(f), [`${E}(B`, ['charset']])
+})
+
+test('restore takes ESC 8 and ESC[u as changing the attributes, G0 and auto-wrap', () => {
+  for (const s of [`${E}7${E}8`, `${E}[s${E}[u`]) {
+    const f = new TermFilter()
+    f.push(Buffer.from(s))
+    assert.deepEqual(restored(f), [`${E}[0m${E}(B${E}[?7h`, ['sgr', 'charset', 'autowrap']], s)
+  }
+  // ESC 7 alone changes nothing on the screen.
+  const f = new TermFilter()
+  f.push(Buffer.from(`${E}7${E}[s`))
+  assert.deepEqual(restored(f), ['', []])
+})
+
+test('restore writes the states in a fixed order', () => {
+  const f = new TermFilter()
+  f.push(Buffer.from(`${E}[?7l${E}(0${E}[?25l${E}[1m`))
+  assert.deepEqual(restored(f), [`${E}[0m${E}[?25h${E}(B${E}[?7h`, ['sgr', 'cursor', 'charset', 'autowrap']])
+})
+
+test('removed sequences and what end() drops do not change the states', () => {
+  const f = new TermFilter()
+  // Not passed: with an intermediate, too long, split and never ended.
+  f.push(Buffer.from(`${E}[1$m${E}[?25;7l${E}[${'1'.repeat(300)}m${E}]0;[31m\x07${E}[3`))
+  f.end()
+  assert.deepEqual(restored(f), ['', []])
+})
+
+test('states split between chunks are tracked once the sequence passes', () => {
+  const f = new TermFilter()
+  f.push(Buffer.from(`${E}[3`))
+  assert.deepEqual(restored(f), ['', []])
+  f.push(Buffer.from('1m'))
+  assert.deepEqual(restored(f), [`${E}[0m`, ['sgr']])
+})
+
+test('taint takes every state as changed, even one a passed sequence set back', () => {
+  const f = new TermFilter()
+  f.push(Buffer.from(`${E}[31m${E}[0m`))
+  f.taint()
+  assert.deepEqual(restored(f), [`${E}[0m${E}[?25h${E}(B${E}[?7h`, ['sgr', 'cursor', 'charset', 'autowrap']])
 })
 
 test('end removes what is held back, and can be called twice', () => {

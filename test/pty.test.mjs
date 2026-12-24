@@ -195,15 +195,28 @@ test('a large paste is relayed to a program that reads it late', { skip: process
   assert.ok(ticks > 5)
 })
 
-test('the terminal leaves raw mode when the command lets the pty go but keeps running', { skip: process.platform !== 'darwin' }, async () => {
-  const { stdin, relay, child } = run('exec </dev/null >/dev/null 2>&1; sleep 1')
-  relay.start()
-  await relay.waitEnd(1000)
-  // The pty ended while the command still runs.
-  assert.equal(child.exitCode, null)
-  assert.deepEqual(stdin.raw, [true, false])
-  await new Promise((resolve) => child.on('exit', resolve))
-  await relay.close()
+// The command outlives the checks, and the test stops it: neither the wait for
+// the end of the pty nor the check that the command still runs depends on how
+// long the command lives. The wait is long for a loaded machine, and the test's
+// timeout is longer than the wait (the default 5 s would cut it short and skip
+// finally).
+test('the terminal leaves raw mode when the command lets the pty go but keeps running', { skip: process.platform !== 'darwin', timeout: 20000 }, async () => {
+  const { stdin, relay, child } = run('exec </dev/null >/dev/null 2>&1; exec sleep 60')
+  const exited = exitOf(child)
+  try {
+    relay.start()
+    // waitEnd also resolves on the timeout: stdin.raw tells whether the pty ended.
+    await relay.waitEnd(10000)
+    assert.deepEqual(stdin.raw, [true, false], 'the terminal did not leave raw mode within 10 s of the start')
+    // The pty ended while the command still runs.
+    assert.equal(child.exitCode, null)
+  } finally {
+    try {
+      process.kill(-child.pid, 'SIGKILL')
+    } catch {}
+    await exited
+    await relay.close()
+  }
   assert.deepEqual(stdin.raw, [true, false])
 })
 

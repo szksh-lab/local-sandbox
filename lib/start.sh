@@ -3,8 +3,90 @@
 # Usage: start.sh <claude|exec> [-C <dir>] [args...]
 set -euo pipefail
 
+# Byte $2 of $1 as a number (0-255), in $byte. The caller sets LC_ALL=C.
+byte_at() {
+  printf -v byte '%d' "'${1:$2:1}"
+  [ "$byte" -ge 0 ] || byte=$((byte + 256))
+}
+
+# For the messages below, which may have names made in the sandbox (the
+# directory of -C resolved through a symlink there): $1 with the controls
+# escaped as the launcher does (lib/term-filter.mjs), in $escaped. C0, LF and
+# DEL as \xNN, C1 as \uNNNN, and the bytes that are not valid UTF-8 as \xNN
+# (the launcher writes them as U+FFFD), so that a name cannot send control
+# sequences to the terminal or start a line of its own. The rest, '\' and
+# valid UTF-8 included, is kept as it is. Byte by byte whatever the locale,
+# with no commands, in bash 3.2 (macOS's /bin/bash) too.
+escape_message() {
+  local LC_ALL=C
+  local s=$1 out='' i=0 n need lo hi j byte lead
+  n=${#s}
+  while [ "$i" -lt "$n" ]; do
+    byte_at "$s" "$i"
+    lead=$byte
+    if [ "$lead" -lt 32 ] || [ "$lead" -eq 127 ]; then
+      printf -v byte '\\x%02X' "$lead"
+      out+=$byte
+      i=$((i + 1))
+      continue
+    fi
+    if [ "$lead" -lt 128 ]; then
+      out+=${s:i:1}
+      i=$((i + 1))
+      continue
+    fi
+    # The length of the character from its first byte, and the range of its
+    # second byte (RFC 3629: no overlong forms, surrogates or code points
+    # above U+10FFFF).
+    lo=128 hi=191
+    if [ "$lead" -ge 194 ] && [ "$lead" -le 223 ]; then
+      need=1
+    elif [ "$lead" -ge 224 ] && [ "$lead" -le 239 ]; then
+      need=2
+      [ "$lead" -ne 224 ] || lo=160
+      [ "$lead" -ne 237 ] || hi=159
+    elif [ "$lead" -ge 240 ] && [ "$lead" -le 244 ]; then
+      need=3
+      [ "$lead" -ne 240 ] || lo=144
+      [ "$lead" -ne 244 ] || hi=143
+    else
+      need=0
+    fi
+    j=1
+    while [ "$need" -gt 0 ] && [ "$j" -le "$need" ]; do
+      if [ $((i + j)) -ge "$n" ]; then
+        need=0
+        break
+      fi
+      byte_at "$s" $((i + j))
+      if [ "$byte" -lt "$lo" ] || [ "$byte" -gt "$hi" ]; then
+        need=0
+        break
+      fi
+      lo=128 hi=191
+      j=$((j + 1))
+    done
+    if [ "$need" -eq 0 ]; then
+      printf -v byte '\\x%02X' "$lead"
+      out+=$byte
+      i=$((i + 1))
+      continue
+    fi
+    byte_at "$s" $((i + 1))
+    if [ "$lead" -eq 194 ] && [ "$byte" -le 159 ]; then
+      printf -v byte '\\u%04X' "$byte"
+      out+=$byte
+    else
+      out+=${s:i:need+1}
+    fi
+    i=$((i + need + 1))
+  done
+  escaped=$out
+}
+
 die() {
-  echo "sandbox: $*" >&2
+  escape_message "$*"
+  printf 'sandbox: %s\n' "$escaped" >&2
   exit 1
 }
 
@@ -70,7 +152,7 @@ fi
 repos="$share/repos/github.com"
 if [ "${1-}" = -C ]; then
   [ $# -ge 2 ] || die "-C needs a directory"
-  workdir=$(/bin/realpath "$2") || die "cannot resolve $2"
+  workdir=$(/bin/realpath "$2" 2>/dev/null) || die "cannot resolve $2"
   case $workdir in
   "$repos"/*) ;;
   *) die "-C takes a directory under $repos (the sandbox's repos), not $workdir. Elsewhere, cd there and start without -C" ;;
@@ -78,7 +160,7 @@ if [ "${1-}" = -C ]; then
   [ -d "$workdir" ] || die "$workdir is not a directory"
   shift 2
 else
-  workdir=$(/bin/realpath "$PWD") || die "cannot resolve the current directory"
+  workdir=$(/bin/realpath "$PWD" 2>/dev/null) || die "cannot resolve the current directory"
   case $workdir in
   "$share" | "$share"/*)
     die "do not cd into $share outside the sandbox (the sandbox writes there). Start with -C <dir> for the sandbox's repos" ;;

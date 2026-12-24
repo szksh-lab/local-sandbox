@@ -7,9 +7,11 @@ import { test } from 'node:test'
 import { staticErrors } from '../lib/config.mjs'
 import {
   CommandValue,
+  GPG_PROGRAM_REGEXP,
   certificateBlocks,
   execFailure,
   filteredPath,
+  gpgProgramFrom,
   headerLines,
   parseValue,
   resolveCommand,
@@ -167,4 +169,49 @@ test('execFailure tells why a command did not end with an exit code', async () =
   assert.equal(execFailure(await errOf('/bin/sh', ['-c', 'exit 2']), '/bin/sh'), undefined)
   assert.equal(execFailure(await errOf('/bin/sh', ['-c', 'exit 0']), '/bin/sh'), undefined)
   assert.equal(execFailure(new Error('x'), '/bin/sh'), '/bin/sh failed')
+})
+
+test('gpgProgramFrom decides the gpg program as git does', () => {
+  assert.equal(gpgProgramFrom(''), 'gpg')
+  assert.equal(gpgProgramFrom('gpg.program\n/a\0'), '/a')
+  assert.equal(gpgProgramFrom('gpg.openpgp.program\n/b\0'), '/b')
+  // Synonyms: the last one wins.
+  assert.equal(gpgProgramFrom('gpg.program\n/a\0gpg.openpgp.program\n/b\0'), '/b')
+  assert.equal(gpgProgramFrom('gpg.openpgp.program\n/b\0gpg.program\n/a\0'), '/a')
+  assert.equal(gpgProgramFrom('gpg.program\n/a\0gpg.program\n/c\0'), '/c')
+  // Spaces and line breaks in a value are kept; the ends are trimmed.
+  assert.equal(gpgProgramFrom('gpg.program\n /opt/my gpg \0'), '/opt/my gpg')
+  assert.equal(gpgProgramFrom('gpg.program\n/a\nb\0'), '/a\nb')
+  // git fails to sign: an empty last value, or a key without a value anywhere.
+  assert.equal(gpgProgramFrom('gpg.program\n\0'), '')
+  assert.equal(gpgProgramFrom('gpg.program\n/a\0gpg.openpgp.program\n  \0'), '')
+  assert.equal(gpgProgramFrom('gpg.program\0'), '')
+  assert.equal(gpgProgramFrom('gpg.program\0gpg.program\n/a\0'), '')
+  // An empty value before a later one is overwritten, as in git.
+  assert.equal(gpgProgramFrom('gpg.program\n\0gpg.program\n/a\0'), '/a')
+})
+
+test('gpgProgramFrom reads the keys git reads from git config', async () => {
+  const dir = tmp()
+  const file = path.join(dir, 'gitconfig')
+  const programOf = (text) => {
+    fs.writeFileSync(file, text)
+    return new Promise((resolve) => {
+      execFile(
+        '/usr/bin/git',
+        ['config', '--file', file, '-z', '--get-regexp', GPG_PROGRAM_REGEXP],
+        { encoding: 'utf8', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' } },
+        (err, stdout) => resolve(err ? (err.code === 1 ? 'gpg' : `error ${err.code}`) : gpgProgramFrom(stdout)),
+      )
+    })
+  }
+  assert.equal(await programOf('[user]\n\tname = x\n'), 'gpg')
+  assert.equal(await programOf('[gpg]\n\tprogram = /a\n[gpg "openpgp"]\n\tprogram = /opt/my gpg\n'), '/opt/my gpg')
+  assert.equal(await programOf('[gpg "openpgp"]\n\tprogram = /b\n[GPG]\n\tProgram = /a\n'), '/a')
+  // The subsection is case sensitive in git; the old [gpg.openpgp] form is lowercased.
+  assert.equal(await programOf('[gpg "OpenPGP"]\n\tprogram = /b\n'), 'gpg')
+  assert.equal(await programOf('[gpg.openpgp]\n\tprogram = /b\n'), '/b')
+  assert.equal(await programOf('[gpg]\n\tprogram\n[gpg]\n\tprogram = /a\n'), '')
+  assert.equal(await programOf('[gpg]\n\tprogram =\n'), '')
+  assert.equal(await programOf('[gpg]\n\tprogram = "/a\\nb"\n'), '/a\nb')
 })

@@ -74,10 +74,11 @@ test('the allowed CSIs pass', () => {
   pass(`${E}[38;2;255;0;0m${E}[38:5:1m${E}[0m`)
   pass(`${E}[s${E}[u`)
   pass(`${E}[?25l${E}[?25h`)
+  pass(`${E}[?7l${E}[?7h`)
 })
 
 test('other CSIs are removed whole', () => {
-  for (const s of ['[6n', '[5n', '[c', '[>c', '[=c', '[21t', '[14t', '[?2004h', '[?1049h', '[?25$p', '[ q', '[!p', '[1s', '[1;2u', '[?u', '[>1u', '[?1000h', '[20h', '[?6n', '[x', '[r', '[1;24r', '[?7l']) {
+  for (const s of ['[6n', '[5n', '[c', '[>c', '[=c', '[21t', '[14t', '[?2004h', '[?1049h', '[?25$p', '[ q', '[!p', '[1s', '[1;2u', '[?u', '[>1u', '[?1000h', '[20h', '[?6n', '[x', '[r', '[1;24r', '[?7;25l', '[?07l', '[7l', '[?7$p', '[?7s']) {
     drop(`${E}${s}`, 'z')
   }
   // Not ended yet when another byte comes.
@@ -159,6 +160,38 @@ test('sequences split between chunks are joined, and nothing of them is written 
   assert.equal(f.push(Buffer.from(`${E}]0`)).toString(), '')
   assert.equal(f.push(Buffer.from(`;t${E}`)).toString(), '')
   assert.equal(f.push(Buffer.from('\\d')).toString(), 'd')
+})
+
+test('autoWrapOff tells whether the last ?7 passed turned auto-wrap off', () => {
+  const f = new TermFilter()
+  assert.equal(f.autoWrapOff, false)
+  f.push(Buffer.from(`${E}[?7l\rspin`))
+  assert.equal(f.autoWrapOff, true)
+  f.push(Buffer.from(`${E}[?7h`))
+  assert.equal(f.autoWrapOff, false)
+  f.push(Buffer.from(`${E}[?7l`))
+  // Removed sequences change nothing.
+  f.push(Buffer.from(`${E}[?7;25h${E}[?07h${E}[7h`))
+  assert.equal(f.autoWrapOff, true)
+  f.end()
+  assert.equal(f.autoWrapOff, true)
+})
+
+test('autoWrapOff follows ?7 split between chunks, and not one cut off at the end', () => {
+  const f = new TermFilter()
+  assert.equal(f.push(Buffer.from(`${E}[?`)).toString(), '')
+  assert.equal(f.push(Buffer.from('7')).toString(), '')
+  assert.equal(f.push(Buffer.from('l')).toString(), `${E}[?7l`)
+  assert.equal(f.autoWrapOff, true)
+  assert.equal(f.push(Buffer.from(`${E}[?7`)).toString(), '')
+  f.end()
+  assert.equal(f.autoWrapOff, true)
+
+  const g = new TermFilter()
+  g.push(Buffer.from(`${E}[?7`))
+  g.end()
+  assert.equal(g.autoWrapOff, false)
+  assert.equal(g.stats().count, 1)
 })
 
 test('end removes what is held back, and can be called twice', () => {

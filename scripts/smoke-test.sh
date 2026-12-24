@@ -292,7 +292,16 @@ send "c"
 want "pty: a key without Enter after Ctrl-Z and fg" {key:c[\r\n]}
 exec /usr/bin/pkill -STOP -f {libexec/local-sandbox launcher .*stop-out}
 want "pty: STOP from outside stops the job" {Stopped[^\r\n]*[\r\n]+outer> }
+# Wait before bg: sent at once, bg lets the launcher read the terminal before
+# its SIGCONT handler stops the input, and SIGTTIN stops it ("Stopped (tty
+# input)"). fg then sets raw again after that stop, and the way tested here
+# (the input stopped in the background, raw again on fg) is not taken.
+after 1000
 send "bg\r"
+expect "outer> "
+# The sleep: a stop by SIGTTIN right after bg shows up in jobs.
+send "sleep 1; jobs -l; echo jobs-\$((1+1))\r"
+want "pty: the job runs in the background after bg" {Running[^\r\n]*[\r\n]+jobs-2[\r\n]}
 expect "outer> "
 send "fg\r"
 wait_raw $term

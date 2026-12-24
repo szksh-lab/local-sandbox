@@ -296,9 +296,12 @@ test('holdOutput keeps the output of the pty from the terminal until releaseOutp
 })
 
 test('a key relayed after the command ended does not stop the check', darwin, async () => {
-  const { stdin, relay, child } = run("printf '\\033[5n'")
+  const { stdin, stdout, relay, child } = run("printf '\\033[5n'")
+  const exited = exitOf(child)
   relay.start()
-  await exitOf(child)
+  // The terminal answers once the query has reached it.
+  while (!stdout.bytes().includes(b('\x1b[5n'))) await sleep(1)
+  await exited
   // Before the relay sees the end of the pty: writing it may fail (EIO).
   answer(stdin, '\x1b[0n')
   await relay.waitEnd(1000)
@@ -309,4 +312,17 @@ test('a key relayed after the command ended does not stop the check', darwin, as
   const r = await p
   assert.equal(r.result, 'answered')
   relay.stopInput('exit')
+})
+
+test('a relay closed before it started does not read the input', darwin, async () => {
+  const native = loadNative(nativePath(srcDir))
+  const pty = openPty(native, { cols: 90, rows: 25 })
+  const stdin = new FakeInput()
+  const relay = new Relay({ native, master: pty.master, input: stdin, output: new FakeOutput(), isForeground: () => true, readSize: () => undefined, lateReplies: true })
+  fs.closeSync(pty.slave)
+  await relay.close()
+  assert.equal(relay.discarding, false)
+  assert.equal(stdin.paused, true)
+  assert.deepEqual(stdin.raw, [])
+  assert.equal((await relay.confirm()).skipped, 'not started')
 })

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { appendProfileRules, oauthCallbackRules, restrictTtys } from '../lib/profile.mjs'
+import { appendProfileRules, markerRules, oauthCallbackRules, restrictTtys } from '../lib/profile.mjs'
 
 const profile = '(version 1)\n(deny default)\n(allow pseudo-tty)\n(allow file-ioctl (regex #"^/dev/ttys"))'
 const cmd = (p) => `env A=1 /usr/bin/sandbox-exec -p '${p}' bash -c 'echo hi'`
@@ -56,4 +56,28 @@ test('oauth callback rules allow one port', () => {
   assert.match(r, /network-bind \(local ip "localhost:47391"\)/)
   assert.throws(() => oauthCallbackRules(80))
   assert.throws(() => oauthCallbackRules('47391'))
+})
+
+const copy = `${'a'.repeat(40)}-20261224081240`
+
+test('markerRules allows the marker directory and denies local-sandbox and the copy', () => {
+  assert.deepEqual(markerRules('/Users/u/.local/state/local-sandbox/marker', copy).slice(1), [
+    '(allow file-read-data (subpath "/Users/u/.local/state/local-sandbox/marker"))',
+    '(deny file-read-data (literal "/Users/u/.local/state/local-sandbox/marker/local-sandbox"))',
+    `(deny file-read-data (literal "/Users/u/.local/state/local-sandbox/marker/${copy}"))`,
+  ])
+})
+
+test('markerRules accepts a SHA-256 tree', () => {
+  assert.doesNotThrow(() => markerRules('/m', `${'b'.repeat(64)}-20261224081240`))
+})
+
+test('markerRules refuses unexpected paths and names', () => {
+  assert.throws(() => markerRules('m', copy))
+  assert.throws(() => markerRules('/m"x', copy))
+  assert.throws(() => markerRules('/m\\x', copy))
+  assert.throws(() => markerRules('/m\nx', copy))
+  assert.throws(() => markerRules('/m', 'local-sandbox'))
+  assert.throws(() => markerRules('/m', `${'a'.repeat(39)}-20261224081240`))
+  assert.throws(() => markerRules('/m', `${copy}"`))
 })

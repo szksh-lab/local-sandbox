@@ -53,7 +53,7 @@ See "Remaining risks" for details.
 - When the starting terminal is a tty, ioctl is allowed on that terminal only, for Claude Code's screen (srt's `allowPty`). The launcher appends rules to the profile srt generates, denying reads and writes of other terminals (other tabs, for example) and typing into the terminal (TIOCSTI, which could type commands into the outer shell). When you upgrade srt, check that the shape of the profile `lib/profile.mjs` relies on has not changed (if it has, the launcher refuses to start)
 - New terminals (pty) cannot be opened inside the sandbox (`script`, expect, tests using node-pty and so on fail)
 - The sandbox works in its own place for clones and worktrees (the sandbox's repos, `~/.local/share/local-sandbox/repos/github.com/`). It cannot write the outside repos (`~/repos/src/github.com/` and so on). Git outside never reads files the sandbox wrote and never runs in the sandbox's repos (see "The sandbox's repos" below)
-- Processes started in the sandbox may survive `sclaude` / `sbx` (ones detached with `setsid`). Surviving processes can read and write the terminal (they have no network). If you see suspicious output or lost input after exit, close the terminal
+- Processes started in the sandbox may survive `sclaude` / `sbx` (ones detached with `setsid`). Surviving processes can read and write the terminal (they have no network), and keep the profile of the version that started them. List them with `sbx-ps` (see "Processes in the sandbox" below). If you see suspicious output or lost input after exit, close the terminal
 - The sandbox can write only the sandbox's repos, its own directories, and the files you allow with `extraWrite`
 - Commit signing is delegated to the launcher, which signs with your current gpg key. The key never enters the sandbox. gpg (the last of `gpg.program` and `gpg.openpgp.program` in the file `git config --global` reads, as git decides it; default `gpg`) is found and checked on every signing like `command` of values: a name is found in PATH without the directories the sandbox can write, and every symlink hop and the final file must be outside the places the sandbox can write. gpg runs with that PATH. If the last value is empty or one of the keys has no value (git cannot sign then either), the check fails, or gpg cannot start (it is not executable, for one), is killed by a signal, or prints too much, signing fails with the reason (also in the launcher log)
 
@@ -238,6 +238,7 @@ rm -rf "$boot"
 ln -s ~/.local/state/local-sandbox/current/bin/sclaude ~/.local/bin/sclaude
 ln -s ~/.local/state/local-sandbox/current/bin/sbx ~/.local/bin/sbx
 ln -s ~/.local/state/local-sandbox/current/bin/sbx-approve ~/.local/bin/sbx-approve
+ln -s ~/.local/state/local-sandbox/current/bin/sbx-ps ~/.local/bin/sbx-ps
 ```
 
 ### Update
@@ -249,9 +250,42 @@ sbx-approve --repo <outside clone> <commit>    # to approve a commit before it i
 ```
 
 - The diff compares the extracted files with the previous version, not the git objects of the source
-- Approval is refused if there are: symlinks, submodules, `.gitattributes`, `.npmrc`, files with control characters or Unicode bidirectional control characters, dependencies not from `registry.npmjs.org` or without integrity
+- `sbx-approve` compiles `lib/sandbox-check.c` into `libexec/sandbox-check` of the installed copy with the Command Line Tools' `clang` (the helper of `sbx-ps`). Without the Command Line Tools it warns and installs without the helper. `libexec` is left out of the diff
+- Approval is refused if there are: symlinks, submodules, `.gitattributes`, `.npmrc`, `libexec` at any depth (in any case), files with control characters or Unicode bidirectional control characters, dependencies not from `registry.npmjs.org` or without integrity
 - `--repo` takes only a plain clone in the outside repos (`~/repos/src/github.com/<owner>/<repo>`) or a worktree of a `+worktrees` hub. The sandbox's repos are refused (before running git). To approve changes made in the sandbox, push them from the sandbox, fetch them into an outside clone, and run `sbx-approve --repo <outside clone> <commit>`
 - If `current` is lost, run `bin/sbx-approve` of a previous version left in `~/.local/state/local-sandbox/installed/`. If `installed/` is gone too and you have used the sandbox before, bootstrap only after confirming that the commit you extract was reviewed in a PR and merged
+
+## Processes in the sandbox (`sbx-ps`)
+
+`sbx-ps` lists your processes in local-sandbox's sandboxes, running or left after `sclaude` / `sbx` exited (detached with `setsid`, for one). Run it outside the sandbox, from the approved copy (`~/.local/state/local-sandbox/current/bin/sbx-ps`); elsewhere it refuses with exit code 1.
+
+```
+$ sbx-ps
+PID    STARTED                   FOUND_BY  VERSION                                                            COMMAND
+75521  Thu Dec 24 08:12:55 2026  marker    4872d2bfd4a31db4acbc6c5064a3d3441db94492-20261224081240 (current)  /Users/me/.local/bin/claude --add-dir ...
+76816  Wed Dec 23 21:00:01 2026  marker    fefc24c2cde84f1227799cadad9cf6e6b4e820ca-20261223231036            /bin/sleep 3600
+75639  Thu Dec 24 08:12:59 2026  env       unknown                                                            fdev-mcp-server server terraform
+```
+
+It prints `no sandbox processes` if there are none. The exit code is 0 either way.
+
+- `FOUND_BY` `marker`: the launcher adds rules to the profile that mark the sandbox and the copy that started it (`~/.local/state/local-sandbox/marker/`: `local-sandbox` and the copy's own file cannot be read from the sandbox). `sbx-ps` asks macOS (`sandbox_check`) which processes have them, so they are found even with the environment cleared. The marks never change while the process runs, and the sandbox cannot write the marker files
+- `FOUND_BY` `env`: processes in a sandbox with `LOCAL_SANDBOX=1` in their environment (`ps -E`), for versions without markers. `VERSION` is taken from `SBX_SRC_DIR`, which the process itself holds. These are hints only:
+  - processes that cleared their environment are not found
+  - macOS `ps -E` does not show the environment of system commands (`/bin/sleep`, `bash`, `zsh`...), so those are not found either (node and others are)
+  - processes in other sandboxes with `LOCAL_SANDBOX=1` in their arguments may be listed
+- `VERSION`: the copy under `installed/`. `(current)` marks the copy `current` points at; `unknown` when it cannot be told. `env` rows never get `(current)`, because a process can rewrite its own environment
+- Processes the sandbox had launchd start (`open -a`, for one) run outside the sandbox and are not listed
+- Searching by the markers needs the helper `libexec/sandbox-check`, compiled by `sbx-approve` (Command Line Tools). Without it, or without the marker files (they are created when `sclaude` or `sbx` starts), `sbx-ps` warns and searches by the environment only. Then the current version's processes are listed as `env` too, and those whose `VERSION` is the current copy get `(current?)`. Without the helper, processes outside any sandbox with `LOCAL_SANDBOX=1` in their arguments may be listed too
+- If a process could not be checked, its pid is printed to stderr
+
+### Checking for processes of old versions
+
+After an update, run `sbx-ps`, end the rows that are neither `(current)` nor `(current?)` with `kill <pid>`, and run `sbx-ps` again to see them gone.
+
+- Between versions with markers: if `sbx-ps` prints none of the warnings (no helper, no marker files, pids it could not check), and no row lacks `(current)`, no process of an old version with markers is left
+- Processes of versions without markers (before `sbx-ps`) are found only by their environment, so the check above cannot rule them out. To be sure, restart the Mac once after the first update to a version with markers
+- The first update to a version with `sbx-ps` is installed by the previous `sbx-approve`, which does not compile the helper or show the link of `sbx-ps`. Approve the same commit again with the new `~/.local/state/local-sandbox/current/bin/sbx-approve` (it compiles the helper), and link `sbx-ps` (see "First install")
 
 ## Configuration
 
@@ -372,6 +406,7 @@ The launcher never refreshes the claude.ai token; it reads the keychain again wh
 |------|----------|------------------|
 | `~/.local/state/local-sandbox/installed/`, `current` | approved launchers | readable, not writable |
 | `~/.local/state/local-sandbox/` (zdotdir, gh, npmrc, corp-ca.pem (`caCerts`), the signing socket) | settings the launcher writes | readable, not writable |
+| `~/.local/state/local-sandbox/marker/` | the empty marker files of `sbx-ps` | readable, not writable (except `local-sandbox` and the copy's own file, which cannot be read) |
 | `~/.local/state/local-sandbox/log/` | the launcher's log | not readable |
 | `~/.local/state/local-sandbox/mcp-oauth/` | the tokens of `mcpOAuth` and the clients the launcher registered | not readable |
 | `~/.local/share/local-sandbox/claude/` | the config directory of Claude Code in the sandbox (`CLAUDE_CONFIG_DIR`) | writable |

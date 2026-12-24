@@ -1,0 +1,38 @@
+---
+# Test, build, and start real sandboxes from the built archive.
+name: build (workflow_call)
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: The version to build (default v0.0.0-<commit>)
+        required: false
+        default: ""
+        type: string
+permissions: {}
+jobs:
+  build:
+    runs-on: macos-26 # arm64
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aquaproj/aqua-installer@966f80266c2191b1b85ff936343ebb7b6d5b9ac1 # v4.2.1
+        with:
+          aqua_version: v2.66.7
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun test
+      - run: scripts/build.sh ${VERSION:+"$VERSION"}
+        env:
+          VERSION: ${{ inputs.version }}
+      - run: scripts/smoke-test.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: |
+            dist/*.tar.gz
+            dist/*.txt
+          compression-level: 0 # Already compressed

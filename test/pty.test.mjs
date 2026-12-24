@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { Relay, foregroundOf, loadNative, openPty, ptyStdio } from '../lib/pty.mjs'
+import { Relay, foregroundOf, loadNative, nativePath, openPty, ptyStdio } from '../lib/pty.mjs'
 
 const srcDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 
@@ -46,7 +46,7 @@ class FakeOutput extends EventEmitter {
 }
 
 function run(script, { input = [] } = {}) {
-  const native = loadNative(srcDir)
+  const native = loadNative(nativePath(srcDir))
   const pty = openPty(native, { cols: 90, rows: 25 })
   const stdin = new FakeInput()
   const stdout = new FakeOutput()

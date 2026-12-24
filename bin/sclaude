@@ -2,4 +2,4 @@
 # Run Claude Code in the sandbox: sclaude [-C <dir>] [args...]. Arguments are passed to claude.
 set -euo pipefail
 self=$(/bin/realpath "${BASH_SOURCE[0]}")
-exec /bin/bash "$(dirname "$(dirname "$self")")/lib/start.sh" claude "$@"
+exec /bin/bash "$(/usr/bin/dirname "$(/usr/bin/dirname "$self")")/lib/start.sh" claude "$@"

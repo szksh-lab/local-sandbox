@@ -40,8 +40,8 @@ See "Remaining risks" for details.
 
 - Obtaining credentials: logging in to the tools that issue tokens (`ghtkn auth` and so on). local-sandbox only runs them outside the sandbox and adds the values in the proxy. Where those tools store tokens must be in `denyRead`
 - Fitting your organization: internal API headers, a corporate CA, and the destinations to allow are configuration
-- Installing tools: node, claude, gh, git and so on
-- Installing and updating local-sandbox itself in a place the sandbox cannot write, and deciding which version to trust. `sbx-approve` (see "Install and update") is one way to do it
+- Installing tools: claude, gh, git and so on
+- Installing and updating local-sandbox itself in a place the sandbox cannot write, and deciding which version to trust (see "Install and update")
 - Work outside the sandbox: cloning into the outside repos, merging, docker and so on
 - Linux and Windows (macOS only)
 - Signing other than gpg (`gpg.format=ssh` and so on)
@@ -53,7 +53,7 @@ See "Remaining risks" for details.
 - Started interactively (stdin and stdout are terminals, and `sclaude` / `sbx` is the foreground job), the sandbox never gets your terminal (pty mode). The launcher, outside the sandbox, makes a new pty and gives it to the command as stdin and stdout (and stderr if it is a terminal), and relays keys, output and the window size between your terminal and the pty. The pty has the settings of your terminal. When the command ends, the launcher kills the processes left in its process group and closes the pty: processes left in the sandbox can no longer read or write any terminal (see "Remaining risks")
   - The sandbox uses the pty through the descriptors it inherits and through `/dev/tty` (its controlling terminal). It cannot open the pty by its path (`/dev/ttysNNN`), which a new terminal gets soon after the pty is closed. Writing to `/dev/stdout`, `/dev/stderr` and `/dev/fd/N` fails in the sandbox with or without pty mode (srt's profile)
   - Do not use Ctrl-Z in the sandbox: it stops the program in the pty, not `sclaude` / `sbx`, so you do not get back to the outer shell and the program cannot be resumed (the screen looks frozen). Close the terminal, or send `kill` to `sclaude` / `sbx` from another terminal, to end it
-  - The pty comes from node-pty's native module (`open` and `resize` only), which the launcher loads outside the sandbox
+  - The pty comes from node-pty's native module (`lib/pty.node`; `open` and `resize` only), which the launcher loads outside the sandbox
 - Otherwise (`sbx git log | less`, `sbx git diff > x.patch`, `sbx make &`), the command gets the descriptors as they are. When stdin is a terminal, ioctl is allowed on that terminal only (srt's `allowPty`)
 - In both cases the launcher appends rules to the profile srt generates, denying reads and writes of other terminals (other tabs, for example) and typing into a terminal (TIOCSTI, which could type commands into the outer shell). When you upgrade srt, check that the shape of the profile `lib/profile.mjs` relies on has not changed (if it has, the launcher refuses to start)
 - Descriptors other than stdin, stdout and stderr that `sclaude` / `sbx` inherit are not passed to the sandbox
@@ -231,62 +231,99 @@ Entries containing `.local/share/local-sandbox`, and entries where `/tmp/claude`
 
 ## Install and update
 
-The launcher runs from an approved copy extracted into `~/.local/state/local-sandbox/installed/`, which the sandbox cannot write. Pulling the clone does not change the running version until you approve it with `sbx-approve`. Do not run `npm ci` or `bin/sclaude` directly in the clone (unapproved code would run outside the sandbox).
+local-sandbox is released as an archive for macOS on Apple silicon. It holds the launcher as an executable (with the [Bun](https://bun.com/) runtime and srt in it), the scripts used in the sandbox and the default settings. You need no clone, Node.js or Bun.
 
-### First install (bootstrap)
+The launcher handles your credentials outside the sandbox, so verify the archive before you extract it, and extract it in a place the sandbox cannot write.
 
-Before ever starting the sandbox, run `sbx-approve` taken out of the clone.
+### Install
 
 ```sh
-repo=~/repos/src/github.com/szksh-lab/local-sandbox
-boot=$(mktemp -d)
-GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 \
-  git -C "$repo" archive HEAD | tar -x -C "$boot"
-bash "$boot/bin/sbx-approve"   # read the whole diff and approve with y
-rm -rf "$boot"
-ln -s ~/.local/state/local-sandbox/current/bin/sclaude ~/.local/bin/sclaude
-ln -s ~/.local/state/local-sandbox/current/bin/sbx ~/.local/bin/sbx
-ln -s ~/.local/state/local-sandbox/current/bin/sbx-approve ~/.local/bin/sbx-approve
-ln -s ~/.local/state/local-sandbox/current/bin/sbx-ps ~/.local/bin/sbx-ps
+(
+  set -eu
+  version=v0.1.0
+  dir=~/.local/lib/local-sandbox/$version
+  archive=local-sandbox_darwin_arm64.tar.gz
+  tmp=$(mktemp -d)
+  gh release download "$version" -R szksh-lab/local-sandbox -p "$archive" -D "$tmp"
+  gh attestation verify "$tmp/$archive" \
+    --repo szksh-lab/local-sandbox \
+    --signer-workflow szksh-lab/local-sandbox/.github/workflows/release.yaml \
+    --source-ref refs/heads/main
+  [ "$(tar -xOzf "$tmp/$archive" local-sandbox/VERSION)" = "$version" ]
+  mkdir -p "$dir" ~/.local/bin
+  tar -xzf "$tmp/$archive" -C "$dir" --strip-components 1
+  rm -rf "$tmp"
+  for c in sclaude sbx sbx-ps; do ln -sfh "$dir/bin/$c" ~/.local/bin/$c; done
+)
 ```
+
+- `gh attestation verify` checks that the release workflow of this repository built the archive from `main`. Do not leave out `--source-ref`: code in a sandbox can push tags and branches, but not `main`. `sclaude` and `sbx` do not verify anything when they start
+- Keep the files of the archive together. `bin/sclaude` alone does not work
+- Any place works if the sandbox cannot write it. `sclaude` and `sbx` refuse to start if the directory overlaps `~/.local/share/local-sandbox/`, `/tmp/claude` or a `dir` of `extraWrite` (either one in the other), or if a file is missing or is a link out of the directory
+- The executable is not signed with an Apple Developer ID, so macOS may block an archive downloaded with a browser. Use `gh` as above
 
 ### Update
 
+Install the new version in its own directory in the same way; the last command points the links at it. Running sandboxes keep the version they were started with. Remove the directory of an old version only after its `sclaude` and `sbx` have exited: a running sandbox uses the files there (commit signing fails without them). `sbx-ps` shows which versions are running.
+
+### Moving from `sbx-approve`
+
+Older versions were installed from a clone with `sbx-approve`, which is gone. Your configuration, the sandbox's repos, the settings of Claude Code in the sandbox and the tokens of `mcpOAuth` are kept.
+
+1. If you use aqua and got ghtkn only from the `aqua.yaml` of local-sandbox, add it to your own aqua configuration (`AQUA_GLOBAL_CONFIG`, for example). Value commands no longer use that file (see "Credentials")
+2. Install a release as above. It replaces the links in `~/.local/bin`
+3. End the `sclaude` and `sbx` started from the old copies (see "Checking for processes of old versions")
+4. Remove the old copies: `rm -rf ~/.local/state/local-sandbox/installed ~/.local/state/local-sandbox/current ~/.local/bin/sbx-approve`. Do not remove the other files in `~/.local/state/local-sandbox/`
+
+If the `dir` of an `extraWrite` entry contains the install directory, change one of them.
+
+### Release (maintainers)
+
+Push a tag on the head of `main`, then run the `release` workflow on `main`:
+
 ```sh
-git -C ~/repos/src/github.com/szksh-lab/local-sandbox pull
-sbx-approve                                    # read the diff against the previous version and approve with y
-sbx-approve --repo <outside clone> <commit>    # to approve a commit before it is merged
+git fetch origin main
+git tag -s v0.1.0 -m v0.1.0 origin/main
+git push origin v0.1.0
+gh workflow run release.yaml --ref main -f version=v0.1.0
 ```
 
-- The diff compares the extracted files with the previous version, not the git objects of the source
-- `sbx-approve` compiles `lib/sandbox-check.c` into `libexec/sandbox-check` of the installed copy with the Command Line Tools' `clang` (the helper of `sbx-ps`). Without the Command Line Tools it warns and installs without the helper. `libexec` is left out of the diff
-- Approval is refused if there are: symlinks, submodules, `.gitattributes`, `.npmrc`, `libexec` at any depth (in any case), files with control characters or Unicode bidirectional control characters, dependencies not from `registry.npmjs.org` or without integrity
-- `--repo` takes only a plain clone in the outside repos (`~/repos/src/github.com/<owner>/<repo>`) or a worktree of a `+worktrees` hub. The sandbox's repos are refused (before running git). To approve changes made in the sandbox, push them from the sandbox, fetch them into an outside clone, and run `sbx-approve --repo <outside clone> <commit>`
-- If `current` is lost, run `bin/sbx-approve` of a previous version left in `~/.local/state/local-sandbox/installed/`. If `installed/` is gone too and you have used the sandbox before, bootstrap only after confirming that the commit you extract was reviewed in a PR and merged
+It fails if the tag is not of the head of `main`. It tests, builds, attests and publishes a prerelease. Pushing a tag alone releases nothing.
+
+Users trust what is built from `main`, so check what was merged before you release. The proxy refuses pushes to `main` and merges through REST from the sandbox, but not merges through GraphQL (see "Remaining risks"): unless `main` requires an approval, code in a sandbox with a token for this repository can merge a pull request.
+
+To build and test locally:
+
+```sh
+bun install --frozen-lockfile --ignore-scripts
+bun test
+scripts/build.sh
+scripts/smoke-test.sh
+```
 
 ## Processes in the sandbox (`sbx-ps`)
 
-`sbx-ps` lists your processes in local-sandbox's sandboxes, running or left after `sclaude` / `sbx` exited (detached with `setsid`, for one). Run it outside the sandbox, from the approved copy (`~/.local/state/local-sandbox/current/bin/sbx-ps`); elsewhere it refuses with exit code 1.
+`sbx-ps` lists your processes in local-sandbox's sandboxes, running or left after `sclaude` / `sbx` exited (detached with `setsid`, for one). Run it outside the sandbox; inside it refuses with exit code 1.
 
 ```
 $ sbx-ps
-PID    STARTED                   FOUND_BY  VERSION                                                            COMMAND
-75521  Thu Dec 24 08:12:55 2026  marker    4872d2bfd4a31db4acbc6c5064a3d3441db94492-20261224081240 (current)  /Users/me/.local/bin/claude --add-dir ...
-76816  Wed Dec 23 21:00:01 2026  marker    fefc24c2cde84f1227799cadad9cf6e6b4e820ca-20261223231036            /bin/sleep 3600
-75639  Thu Dec 24 08:12:59 2026  env       unknown                                                            fdev-mcp-server server terraform
+PID    STARTED                   FOUND_BY  VERSION           COMMAND
+75521  Thu Dec 24 08:12:55 2026  marker    v0.2.0 (current)  /Users/me/.local/bin/claude --add-dir ...
+76816  Wed Dec 23 21:00:01 2026  marker    v0.1.0            /bin/sleep 3600
+75639  Thu Dec 24 08:12:59 2026  env       unknown           fdev-mcp-server server terraform
 ```
 
 It prints `no sandbox processes` if there are none. The exit code is 0 either way.
 
-- `FOUND_BY` `marker`: the launcher adds rules to the profile that mark the sandbox and the copy that started it (`~/.local/state/local-sandbox/marker/`: `local-sandbox` and the copy's own file cannot be read from the sandbox). `sbx-ps` asks macOS (`sandbox_check`) which processes have them, so they are found even with the environment cleared. The marks never change while the process runs, and the sandbox cannot write the marker files
-- `FOUND_BY` `env`: processes in a sandbox with `LOCAL_SANDBOX=1` in their environment (`ps -E`), for versions without markers. `VERSION` is taken from `SBX_SRC_DIR`, which the process itself holds. These are hints only:
+- `FOUND_BY` `marker`: the launcher adds rules to the profile that mark the sandbox and the version that started it (`~/.local/state/local-sandbox/marker/`: `local-sandbox` and the version's own file cannot be read from the sandbox). `sbx-ps` asks macOS (`sandbox_check`) which processes have them, so they are found even with the environment cleared. The marks never change while the process runs, and the sandbox cannot write the marker files
+- `FOUND_BY` `env`: processes in a sandbox with `LOCAL_SANDBOX=1` in their environment (`ps -E`), for versions without markers. `VERSION` is taken from `SBX_VERSION` (`SBX_SRC_DIR` for copies of `sbx-approve`), which the process itself holds. These are hints only:
   - processes that cleared their environment are not found
   - macOS `ps -E` does not show the environment of system commands (`/bin/sleep`, `bash`, `zsh`...), so those are not found either (node and others are)
   - processes in other sandboxes with `LOCAL_SANDBOX=1` in their arguments may be listed
-- `VERSION`: the copy under `installed/`. `(current)` marks the copy `current` points at; `unknown` when it cannot be told. `env` rows never get `(current)`, because a process can rewrite its own environment
+- `VERSION`: the release (`v0.1.0`), or the name of the copy under `~/.local/state/local-sandbox/installed/` for versions installed with `sbx-approve`. `(current)` marks the version of the `sbx-ps` you ran; `unknown` when it cannot be told. `env` rows never get `(current)`, because a process can rewrite its own environment
 - Processes the sandbox had launchd start (`open -a`, for one) run outside the sandbox and are not listed
 - `sbx-ps` takes the list of pids and then checks them one by one, so a process that keeps changing its pid (forking and ending the parent every few milliseconds) can slip through. Leftover processes that just run are found
-- Searching by the markers needs the helper `libexec/sandbox-check`, compiled by `sbx-approve` (Command Line Tools). Without it, or without the marker files (they are created when `sclaude` or `sbx` starts), `sbx-ps` warns and searches by the environment only. Then the current version's processes are listed as `env` too, and those whose `VERSION` is the current copy get `(current?)`. Without the helper, processes outside any sandbox with `LOCAL_SANDBOX=1` in their arguments may be listed too
+- Searching by the markers needs the helper `libexec/sandbox-check` of the archive. Without it, or without the marker files (they are created when `sclaude` or `sbx` starts), `sbx-ps` warns and searches by the environment only. Then the current version's processes are listed as `env` too, and those whose `VERSION` is the current version get `(current?)`. Without the helper, processes outside any sandbox with `LOCAL_SANDBOX=1` in their arguments may be listed too
 - If a process could not be checked, its pid is printed to stderr
 
 ### Checking for processes of old versions
@@ -295,16 +332,15 @@ After an update, run `sbx-ps`, end the rows that are neither `(current)` nor `(c
 
 - Between versions with markers: if `sbx-ps` prints none of the warnings (no helper, no marker files, pids it could not check), and no row lacks `(current)`, no process of an old version with markers is left (unless it evades `sbx-ps` as described above)
 - Processes of versions without markers (before `sbx-ps`) are found only by their environment, so the check above cannot rule them out. To be sure, restart the Mac once after the first update to a version with markers
-- The first update to a version with `sbx-ps` is installed by the previous `sbx-approve`, which does not compile the helper or show the link of `sbx-ps`. Approve the same commit again with the new `~/.local/state/local-sandbox/current/bin/sbx-approve` (it compiles the helper), and link `sbx-ps` (see "First install")
 
 ## Configuration
 
 The launcher reads two files and merges them:
 
-1. `config.json` of the installed copy (the defaults, approved with `sbx-approve`)
+1. `config.json` in the install directory (the defaults)
 2. `${XDG_CONFIG_HOME:-~/.config}/local-sandbox/config.json` (yours, optional)
 
-Arrays in your file are appended to the defaults (you cannot remove a default entry, such as a `denyRead` path). Other keys replace the defaults. Unknown keys and invalid values stop the launcher. Your file is read as it is, without approval; the way to it must not go through a place the sandbox can write, as for `command` of values (the launcher refuses to start if it does, even when the file is missing).
+Arrays in your file are appended to the defaults (you cannot remove a default entry, such as a `denyRead` path). Other keys replace the defaults. Unknown keys and invalid values stop the launcher. The way to your file must not go through a place the sandbox can write, as for `command` of values (the launcher refuses to start if it does, even when the file is missing).
 
 ```json
 {
@@ -351,7 +387,7 @@ Every credential is a *value command*: a command run outside the sandbox that pr
 | `cacheSeconds` | Without an expiry, how long a value is reused (default 300). `0`: taken once at start |
 | `hint` | What to show when the value cannot be obtained (optional) |
 
-- Commands run in the approved copy (with its `aqua.yaml`, if you use aqua) with that PATH, and fail after 30 seconds. Their output is never logged
+- Commands run in `~/.local/state/local-sandbox/` with that PATH, and fail after 30 seconds. If you use aqua, the versions are those of your own configuration (`AQUA_GLOBAL_CONFIG`, for example). Their output is never logged
 - A value with an expiry is refreshed 10 minutes before it; until it expires, the old value is used if refreshing fails. Refreshes are tried at most once per 30 seconds
 - Every value a mode uses is taken once at start; the launcher refuses to start if one cannot be obtained
 
@@ -405,19 +441,18 @@ The launcher never refreshes the claude.ai token; it reads the keychain again wh
 
 ## Tools
 
-- `node` (for the launcher) is found in PATH without `~/.local/share/local-sandbox/` and `/tmp/claude`. If you use aqua, its proxy picks the version in the approved `aqua.yaml`
+- The launcher needs no `node`. Environment variables starting with `BUN_` are ignored and not passed on, because they change what the Bun runtime in the executable does
 - `claude` is found by the launcher (or `claudePath`); `gh` in the sandbox is found in the sandbox's PATH (`~/.local/bin` is not in it)
 - aqua is optional. If its root directory exists, the sandbox gets its own `AQUA_ROOT_DIR` (`~/.local/share/local-sandbox/aqua/`) and a copy of the outside `policy allow` records. Its `policies` is a symlink to `~/.local/share/local-sandbox/aqua-policies/`, which the launcher writes at every start, keeping the records of the sandbox's repos. Older versions used `~/.local/share/local-sandbox/cache/aqua/`: it is moved at the first start, and can be removed if an older version made it again
-- `sbx-approve` uses aqua (`aqua exec -- npm ci`)
 
 ## Locations
 
 | path | contents | from the sandbox |
 |------|----------|------------------|
-| `~/.local/state/local-sandbox/installed/`, `current` | approved launchers | readable, not writable |
+| the install directory (`~/.local/lib/local-sandbox/<version>/`, for example) | the launcher | readable, not writable |
 | `~/.local/state/local-sandbox/` (gh, npmrc, corp-ca.pem (`caCerts`), the signing socket) | settings the launcher writes | readable, not writable |
 | `~/.local/state/local-sandbox/zdotdir/<pid>-<random>/` | the zsh startup files of one sandbox (`ZDOTDIR`), removed when its launcher exits | readable, not writable |
-| `~/.local/state/local-sandbox/marker/` | the empty marker files of `sbx-ps` | readable, not writable (except `local-sandbox` and the copy's own file, which cannot be read) |
+| `~/.local/state/local-sandbox/marker/` | the empty marker files of `sbx-ps` | readable, not writable (except `local-sandbox` and the version's own file, which cannot be read) |
 | `~/.local/state/local-sandbox/log/` | the launcher's log | not readable |
 | `~/.local/state/local-sandbox/mcp-oauth/` | the tokens of `mcpOAuth` and the clients the launcher registered | not readable |
 | `~/.local/share/local-sandbox/claude/` | the config directory of Claude Code in the sandbox (`CLAUDE_CONFIG_DIR`) | writable |
@@ -447,6 +482,7 @@ For HTTP MCP servers authenticated with OAuth, list them in `mcpOAuth`. The laun
 ```
 
 - Authentication: when a request comes to a server with no usable token, the launcher opens the authorization URL in your default browser (also printed to the terminal and the log). It finds the authorization server from the server's Protected Resource Metadata, registers itself as a client (dynamic client registration; servers without it are not supported), and uses PKCE. The redirect is received on `127.0.0.1` outside the sandbox
+- The launcher's own requests for this follow `HTTPS_PROXY` of the environment. The HTTPS requests from the sandbox, including the ones to the MCP servers, do not: srt connects to their hosts directly
 - The first `sclaude` opens one browser tab per server without a token. Claude Code usually gives up connecting first and shows the server as failed: finish the authentication in the browser, then choose the server in `/mcp` and select Reconnect. If you select Reconnect before finishing, the request waits for the authentication (up to 2 minutes), but Claude Code may show the server as failed again: finish the authentication and select Reconnect again
   - Do not select Authenticate: it makes Claude Code in the sandbox start OAuth of its own (see below), which may open another consent tab for the same server
 - If you closed the launcher's tab or consented in a wrong one, the authentication keeps waiting until 5 minutes after it started. Find the last `opening the authorization URL of <server> <URL>` line of the server in `~/.local/state/local-sandbox/log/launcher.log` (the times are UTC)

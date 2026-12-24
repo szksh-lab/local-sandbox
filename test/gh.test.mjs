@@ -16,11 +16,13 @@ const binDir = path.join(dir, 'bin')
 fs.mkdirSync(binDir)
 fs.writeFileSync(path.join(binDir, 'gh'), '#!/bin/bash\nprintf "%s\\n" "$GH_TOKEN" "$@"\n', { mode: 0o755 })
 const repo = path.join(dir, 'repo')
+// /usr/bin/git is run here first, with the environment of runGh: its first run
+// on a machine writes a cache of Xcode's paths, which `ulimit -f 0` below kills.
 for (const args of [
   ['init', '-q', repo],
   ['-C', repo, 'remote', 'add', 'origin', 'https://github.com/Org-B/repo.git'],
 ]) {
-  const r = spawnSync('git', args, { encoding: 'utf8' })
+  const r = spawnSync('/usr/bin/git', args, { env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8' })
   assert.equal(r.status, 0, r.stderr)
 }
 

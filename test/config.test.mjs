@@ -224,15 +224,16 @@ test('extraWrite dirs going through the data volume fail', { skip: !dataVolumeNa
     assert.match(msg, DATA_VOLUME_MESSAGE, name)
     assert.doesNotMatch(msg, /which the sandbox can write/, name)
   }
-  // A written with the data volume: A is refused, and B is not seen under A.
+  // A written with the data volume: A is refused. (B may be reported too: the
+  // realpath of Bun gives the usual name of A, that of Node does not.)
   const home = tmpHome()
   const msg = overlapLoad(home, { dir: '~/notes/x.md', files: ['*'] }, { dir: `${dataVolumeName(home)}/notes`, files: ['*.md'] }) ?? ''
   assert.match(msg, new RegExp(`dir ${dataVolumeName(home)}/notes goes through /System/Volumes/Data,`))
-  assert.doesNotMatch(msg, /dir ~\/notes\/x\.md/)
-  // The sandbox's directories written with the data volume.
+  // The sandbox's directories written with the data volume. With the realpath
+  // of Bun they are refused by their usual name.
   const home2 = tmpHome()
   writeUser(home2, { extraWrite: [{ dir: '/System/Volumes/Data/private/tmp/claude/x', files: ['*'] }] })
-  assert.throws(() => loadConfig({ srcDir, home: home2, env: {} }), DATA_VOLUME_MESSAGE)
+  assert.throws(() => loadConfig({ srcDir, home: home2, env: {} }), (e) => DATA_VOLUME_MESSAGE.test(e.message) || /is in the sandbox's or the launcher's directories/.test(e.message))
 })
 
 test('a place the sandbox can write before the data volume is reported first', { skip: !dataVolumeName(tmpHome()) && 'no /System/Volumes/Data' }, () => {
@@ -548,6 +549,32 @@ test('mcpOAuth is appended, and its store is in the default denyRead', () => {
   const { config } = loadConfig({ srcDir, home, env: {} })
   assert.deepEqual(config.mcpOAuth, [{ url: 'https://a.example/mcp' }])
   assert.ok(config.denyRead.includes('~/.local/state/local-sandbox/mcp-oauth'))
+})
+
+test('an install directory in a place the sandbox writes fails', () => {
+  const home = tmpHome()
+  const install = path.join(home, '.local/share/local-sandbox/cache/x')
+  fs.mkdirSync(install, { recursive: true })
+  fs.copyFileSync(path.join(srcDir, 'config.json'), path.join(install, 'config.json'))
+  assert.throws(() => loadConfig({ srcDir: install, home, env: {} }), /is installed in .*overlaps/)
+  // Through a symlink too.
+  const link = path.join(home, 'link')
+  fs.symlinkSync(install, link)
+  assert.throws(() => loadConfig({ srcDir: link, home, env: {} }), /is installed in .*overlaps/)
+})
+
+test('extraWrite and the install directory cannot overlap in either direction', () => {
+  const home = tmpHome()
+  const install = path.join(home, 'tools/local-sandbox/v1')
+  fs.mkdirSync(path.join(install, 'lib'), { recursive: true })
+  fs.mkdirSync(path.join(home, 'tools/local-sandbox/v10'))
+  fs.copyFileSync(path.join(srcDir, 'config.json'), path.join(install, 'config.json'))
+  for (const dir of ['~/tools', '~/tools/local-sandbox/v1', '~/tools/local-sandbox/v1/lib']) {
+    writeUser(home, { extraWrite: [{ dir, files: ['*.md'] }] })
+    assert.throws(() => loadConfig({ srcDir: install, home, env: {} }), /is installed in .*overlaps/, dir)
+  }
+  writeUser(home, { extraWrite: [{ dir: '~/tools/local-sandbox/v10', files: ['*.md'] }] })
+  assert.doesNotThrow(() => loadConfig({ srcDir: install, home, env: {} }))
 })
 
 test('the OAuth callback port is opened only when a writeAllow entry has keepAuthorization', () => {

@@ -602,6 +602,137 @@ for (const sigcontFirst of [false, true]) {
   })
 }
 
+// The launcher stopped, and pty-session told that the command (the leader of
+// its group) was continued before fg (kill -CONT of the leader alone): fg
+// continues the rest of the group too, once, whichever of the SIGCONT of the
+// launcher and the cont line comes first.
+let contWhileStoppedPid = 640
+for (const sigcontFirst of [false, true]) {
+  for (const sig of [SIGTSTP, SIGSTOP]) {
+    const pid = contWhileStoppedPid++
+    test(`fg continues the group of a command continued while the launcher was stopped (${SIGNAL_NAMES[sig]}, ${sigcontFirst ? 'SIGCONT' : 'the cont line'} first)`, async () => {
+      let t
+      t = setup({
+        onStopSelf: () => {
+          if (t.stops() !== 1) return
+          if (sigcontFirst) t.job.reconcile()
+          t.send('cont')
+          if (!sigcontFirst) setImmediate(() => t.job.reconcile())
+        },
+      })
+      t.send(`pid ${pid}`)
+      t.send(`stop ${sig}`)
+      await sleep(100)
+      assert.equal(t.stops(), 1)
+      assert.deepEqual(t.kills, [[-pid, 'SIGCONT']])
+      assert.equal(t.relay.calls.at(-1), 'resume')
+      t.events.end()
+      await t.closed
+    })
+  }
+}
+
+test('two continues told while the launcher was stopped: fg continues the group once', async () => {
+  let t
+  t = setup({
+    onStopSelf: () => {
+      t.send('cont')
+      t.send('cont')
+      setImmediate(() => t.job.reconcile())
+    },
+  })
+  t.send('pid 644')
+  t.send(`stop ${SIGTSTP}`)
+  await sleep(100)
+  assert.equal(t.stops(), 1)
+  assert.deepEqual(t.kills, [[-644, 'SIGCONT']])
+  t.events.end()
+  await t.closed
+})
+
+test('a signal passed after a continue told while the launcher was stopped: SIGCONT once', async () => {
+  let t
+  t = setup({
+    onStopSelf: () => {
+      t.send('cont')
+      // kill -INT %1: the signal is handled when the launcher continues.
+      setImmediate(() => {
+        t.job.signal('SIGINT')
+        t.job.reconcile()
+      })
+    },
+  })
+  t.send('pid 645')
+  t.send(`stop ${SIGTSTP}`)
+  await sleep(100)
+  assert.deepEqual(t.kills, [
+    [-645, 'SIGINT'],
+    [-645, 'SIGCONT'],
+  ])
+  t.events.end()
+  await t.closed
+})
+
+test('a continue told while the launcher was stopped continues nothing if the command ended before fg', async () => {
+  let t
+  t = setup({
+    onStopSelf: () => {
+      t.send('cont')
+      setImmediate(() => {
+        t.job.end()
+        t.job.reconcile()
+      })
+    },
+  })
+  t.send('pid 646')
+  t.send(`stop ${SIGTSTP}`)
+  await sleep(100)
+  assert.deepEqual(t.kills, [])
+  t.events.end()
+  await t.closed
+})
+
+test('a continue told right after the launcher could not stop continues nothing, even on a late SIGCONT', async () => {
+  let t
+  t = setup({
+    onStopSelf: () => {
+      if (t.stops() === 1) t.send('cont')
+    },
+  })
+  t.send('pid 647')
+  t.send(`stop ${SIGTSTP}`)
+  await sleep(50)
+  t.job.reconcile()
+  await sleep(10)
+  assert.equal(t.stops(), 1)
+  assert.equal(conts(t.kills, 647), 0)
+  t.events.end()
+  await t.closed
+})
+
+test('a continue told while preparing a stop right after the launcher could not stop continues the group', async () => {
+  // The cont after the newer stop belongs to it (while draining), not to the
+  // stop the launcher could not make.
+  let t
+  t = setup({
+    drainMs: 50,
+    onStopSelf: () => {
+      if (t.stops() !== 1) return
+      t.send('cont')
+      t.send(`stop ${SIGSTOP}`)
+      t.send('cont')
+    },
+  })
+  t.send('pid 648')
+  t.send(`stop ${SIGTSTP}`)
+  await sleep(200)
+  assert.equal(t.stops(), 1)
+  assert.equal(conts(t.kills, 648), 1)
+  assert.equal(t.relay.calls.at(-1), 'resume')
+  t.events.end()
+  await t.closed
+})
+
 test('on SIGCONT the relay sets the terminal again, then the input follows the foreground', async () => {
   const { relay, state, job, events, closed } = setup()
   job.continued()

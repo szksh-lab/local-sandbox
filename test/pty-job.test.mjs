@@ -17,10 +17,12 @@ const SIGTSTP = os.constants.signals.SIGTSTP
 class FakeRelay {
   calls = []
   suspended = false
+  discarding = false
   drainMs = 0
   suspend() {
     this.calls.push('suspend')
     this.suspended = true
+    this.discarding = false
   }
   resume() {
     this.calls.push('resume')
@@ -43,6 +45,7 @@ class LateFakeRelay extends FakeRelay {
   #confirm
   discard() {
     this.calls.push('discard')
+    this.discarding = true
     return true
   }
   holdOutput() {
@@ -65,13 +68,14 @@ class LateFakeRelay extends FakeRelay {
 
 // isStopped(pid): what the check before the launcher stops tells (by default
 // that the command is stopped, as pty-session told).
-function setup({ foreground = true, drainMs = 0, onStopSelf, late = false, isStopped = async () => true, send: toCommand } = {}) {
+function setup({ foreground = true, drainMs = 0, onStopSelf, late = false, isStopped = async () => true, send: toCommand, traceStops = false } = {}) {
   const relay = late ? new LateFakeRelay() : new FakeRelay()
   relay.drainMs = drainMs
   const state = { foreground }
   const kills = []
   const confirms = []
   const checks = []
+  const stopArgs = []
   let stops = 0
   const helper = new EventEmitter()
   helper.pid = 500
@@ -81,8 +85,11 @@ function setup({ foreground = true, drainMs = 0, onStopSelf, late = false, isSto
     isForeground: () => state.foreground,
     kill: (pid, sig) => kills.push([pid, sig]),
     send: toCommand,
-    stopSelf: () => {
+    stopSelf: (arg) => {
       stops++
+      stopArgs.push(arg)
+      // In the relay's calls too, to tell the order.
+      if (traceStops) relay.calls.push(`stopSelf:${arg.group ? 'group' : 'self'}`)
       onStopSelf?.(state)
     },
     onConfirm: (r) => confirms.push(r),
@@ -93,7 +100,7 @@ function setup({ foreground = true, drainMs = 0, onStopSelf, late = false, isSto
   })
   const closed = job.attach(helper, events)
   const send = (line) => events.write(`${line}\n`)
-  return { relay, state, kills, confirms, checks, stops: () => stops, helper, events, job, closed, send }
+  return { relay, state, kills, confirms, checks, stops: () => stops, stopArgs, helper, events, job, closed, send }
 }
 
 test('parseEvent reads the lines of pty-session', () => {
@@ -159,11 +166,13 @@ test('no signal goes to the command after end()', async () => {
 })
 
 test('when the command stops, the launcher holds the input, drains, stops, and on fg continues the command', async () => {
-  const { relay, kills, stops, job, send, events, closed } = setup()
+  const { relay, kills, stops, stopArgs, job, send, events, closed } = setup()
   send('pid 602')
   send('stop 18')
   await sleep(50)
   assert.equal(stops(), 1)
+  // The launcher's process group, as vim stops itself.
+  assert.deepEqual(stopArgs, [{ group: true }])
   // suspend before drain: keys typed after Ctrl-Z stay for the outer shell.
   assert.deepEqual(relay.calls.slice(0, 2), ['suspend', 'drain'])
   // After stopSelf returns (fg), the input is relayed and the command continues.
@@ -611,6 +620,110 @@ test('no refresh after end()', async () => {
   job.end()
   job.continued()
   assert.equal(relay.calls.includes('refresh'), false)
+  events.end()
+  await closed
+})
+
+test('SIGTSTP from outside sets the terminal back, stops the launcher only, then the input follows the foreground', async () => {
+  const { relay, stopArgs, job, events, closed } = setup({ traceStops: true })
+  job.stopFromOutside()
+  assert.deepEqual(stopArgs, [{ group: false }])
+  assert.deepEqual(relay.calls, ['suspend', 'stopSelf:self', 'resume'])
+  events.end()
+  await closed
+})
+
+test('SIGTSTP from outside in the background: the input stays held', async () => {
+  const { relay, state, job, events, closed } = setup({ foreground: false, traceStops: true })
+  job.stopFromOutside()
+  assert.deepEqual(relay.calls, ['suspend', 'stopSelf:self', 'suspend'])
+  // Returned in the foreground (fg sends SIGCONT too: continued() follows).
+  state.foreground = true
+  job.continued()
+  assert.deepEqual(relay.calls.slice(3), ['refresh', 'resume'])
+  job.end()
+  events.end()
+  await closed
+})
+
+test('SIGTSTP from outside returning in the background (bg) holds the input', async () => {
+  const { relay, job, events, closed } = setup({ onStopSelf: (s) => (s.foreground = false), traceStops: true })
+  job.stopFromOutside()
+  assert.deepEqual(relay.calls, ['suspend', 'stopSelf:self', 'suspend'])
+  job.end()
+  events.end()
+  await closed
+})
+
+test('SIGTSTP from outside while the input is dropped or after end() leaves the terminal alone', async () => {
+  const a = setup({ late: true, traceStops: true })
+  a.relay.discard()
+  a.job.stopFromOutside()
+  assert.deepEqual(a.relay.calls, ['discard', 'stopSelf:self', 'resume', 'release'])
+  a.events.end()
+  await a.closed
+  const b = setup({ traceStops: true })
+  b.job.end()
+  b.job.stopFromOutside()
+  assert.deepEqual(b.relay.calls, ['stopSelf:self'])
+  assert.deepEqual(b.stopArgs, [{ group: false }])
+  b.events.end()
+  await b.closed
+})
+
+test('SIGTSTP from outside does not continue a command left stopped by SIGSTOP when the launcher cannot stop', async () => {
+  // stopSelf returns at once and no SIGCONT comes (an orphaned process group).
+  const { relay, kills, job, send, events, closed } = setup({ traceStops: true })
+  send('pid 620')
+  send(`stop ${SIGSTOP}`)
+  await sleep(50)
+  assert.equal(conts(kills, 620), 0)
+  const n = relay.calls.length
+  job.stopFromOutside()
+  assert.deepEqual(relay.calls.slice(n), ['suspend', 'stopSelf:self', 'resume'])
+  assert.equal(conts(kills, 620), 0)
+  events.end()
+  await closed
+})
+
+test('SIGTSTP from outside while preparing to stop: on fg the command continues', async () => {
+  let job
+  // The launcher stops by the SIGTSTP from outside, and fg's SIGCONT comes.
+  const t = setup({
+    drainMs: 100,
+    traceStops: true,
+    onStopSelf: () => {
+      if (t.stopArgs.at(-1).group === false) setImmediate(() => job.continued())
+    },
+  })
+  job = t.job
+  t.send('pid 621')
+  t.send(`stop ${SIGSTOP}`)
+  await sleep(20)
+  // Draining: the relay was suspended by the stop of the command.
+  job.stopFromOutside()
+  await sleep(200)
+  // The launcher stopped only by the SIGTSTP from outside, and the command continues.
+  assert.deepEqual(t.stopArgs, [{ group: false }])
+  assert.deepEqual(t.kills.at(-1), [-621, 'SIGCONT'])
+  assert.equal(t.relay.calls.at(-1), 'resume')
+  t.events.end()
+  await t.closed
+})
+
+test('SIGTSTP from outside while preparing to stop in an orphaned process group: a command stopped by SIGSTOP stays stopped', async () => {
+  const { relay, kills, stopArgs, job, send, events, closed } = setup({ drainMs: 100, traceStops: true })
+  send('pid 622')
+  send(`stop ${SIGSTOP}`)
+  await sleep(20)
+  job.stopFromOutside()
+  // Preparing: the stop is left to it (no reconcile here).
+  assert.equal(relay.calls.at(-1), 'stopSelf:self')
+  await sleep(200)
+  // The preparation goes on as before: the launcher tries to stop, cannot,
+  // and leaves the command stopped.
+  assert.deepEqual(stopArgs, [{ group: false }, { group: true }])
+  assert.equal(conts(kills, 622), 0)
   events.end()
   await closed
 })

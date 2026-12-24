@@ -261,26 +261,44 @@ expect "outer> "
 send "kill %1; sleep 3; jobs; echo jobs-\$((1+1))\r"
 # The job's end, then nothing more from jobs (no launcher left stopped).
 want "pty: kill %1 of a stopped job ends it, and no job is left" {(Terminated|Exit 143)[^\r\n]*[\r\n]+jobs-2[\r\n]}
-# The launcher itself stopped from outside (it cannot catch SIGSTOP, and
-# bash puts its own terminal settings back): after fg the terminal is raw
-# again, so a key without Enter reaches the command. The pattern must match
-# the launcher only (a stop of the command goes the Ctrl-Z way).
-send "$env(SBX) /bin/bash --norc --noprofile -c 'echo stop-out; read -rsn1 k; echo key:\$k; read -rsn1 k; echo key2:\$k; exit 4'\r"
+# The launcher itself stopped from outside: after fg the terminal is raw
+# again, so a key without Enter reaches the command. On SIGTSTP the launcher
+# sets the terminal back before it stops (bash would put its own settings
+# back anyway: the log below tells that the launcher did), twice in a row
+# (the listener is set again), and Ctrl-Z of the command between still goes
+# its own way. Not "Stopped (signal)": stopped by SIGTSTP itself, not by
+# SIGSTOP. SIGSTOP cannot be caught. The pattern must match the launcher
+# only (a stop of the command goes the Ctrl-Z way).
+send "$env(SBX) /bin/bash --norc --noprofile -c 'echo stop-out; while read -rsn1 k; do echo key:\$k; \[ \"\$k\" = q \] && exit 4; done'\r"
 want "pty: stop from outside starts" {stop-out[\r\n]}
+puts "\nLAUNCHER [exec /usr/bin/pgrep -f {libexec/local-sandbox launcher .*stop-out}]"
 exec /usr/bin/pkill -TSTP -f {libexec/local-sandbox launcher .*stop-out}
-want "pty: TSTP from outside stops the job" {Stopped[^\r\n]*[\r\n]+outer> }
+want "pty: TSTP from outside stops the job" {Stopped +[^ (\r\n][^\r\n]*[\r\n]+outer> }
 send "fg\r"
 wait_raw $term
-send "k"
-want "pty: a key without Enter after fg (raw mode again)" {key:k[\r\n]}
+send "a"
+want "pty: a key without Enter after fg (raw mode again)" {key:a[\r\n]}
+exec /usr/bin/pkill -TSTP -f {libexec/local-sandbox launcher .*stop-out}
+want "pty: TSTP from outside stops the job again" {Stopped +[^ (\r\n][^\r\n]*[\r\n]+outer> }
+send "fg\r"
+wait_raw $term
+send "b"
+want "pty: a key without Enter after the second fg" {key:b[\r\n]}
+send "\032"
+want "pty: Ctrl-Z after a stop from outside stops the job" {Stopped +[^ (\r\n][^\r\n]*[\r\n]+outer> }
+send "fg\r"
+wait_raw $term
+send "c"
+want "pty: a key without Enter after Ctrl-Z and fg" {key:c[\r\n]}
 exec /usr/bin/pkill -STOP -f {libexec/local-sandbox launcher .*stop-out}
 want "pty: STOP from outside stops the job" {Stopped[^\r\n]*[\r\n]+outer> }
 send "bg\r"
 expect "outer> "
 send "fg\r"
 wait_raw $term
-send "j"
-want "pty: a key without Enter after bg and fg (raw mode again)" {key2:j[\r\n]}
+send "d"
+want "pty: a key without Enter after bg and fg (raw mode again)" {key:d[\r\n]}
+send "q"
 expect "outer> "
 send "echo code=\$? same=\$(\[ \"\$(stty -g)\" = \"\$before\" \] && echo yes || echo no)\r"
 want "pty: exit code and terminal settings after a stop from outside" {code=4 same=yes[\r\n]}
@@ -294,6 +312,11 @@ if [ "$(grep -c '^RESULT ok' <<<"$pty_out")" != "$(grep -c '^want ' "$tmp/pty.ex
   echo "FAIL interactive: [$pty_out]"
   failed=1
 fi
+# The launcher of the stop from outside set the terminal back on each SIGTSTP
+# (two), and not on Ctrl-Z of the command (it stops itself without it).
+launcher_pid=$(sed -n 's/^LAUNCHER \([0-9]*\).*/\1/p' <<<"$pty_out")
+check "pty: the launcher handled each SIGTSTP from outside" 2 \
+  "$(grep -c "\[${launcher_pid:-none}\] pty-job: SIGTSTP from outside" "$home/.local/state/local-sandbox/log/launcher.log" || true)"
 
 if [ "$os" = Linux ]; then
   # shellcheck source=scripts/smoke-test-linux.sh

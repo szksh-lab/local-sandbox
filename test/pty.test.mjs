@@ -5,11 +5,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { TermFilter } from '../lib/term-filter.mjs'
 import { makeTmpdir } from './tmpdir.mjs'
 import { WHY_INPUT_END, WHY_OUTPUT_FAILED } from '../lib/hangup.mjs'
-import { Relay, checkTerminal, foregroundOf, isForegroundAsync, loadNative, mayWriteTerminal, nativePath, nonPtyPlan, openPty, ptyStdio, readTostop, setOutputOnly, tostopOf } from '../lib/pty.mjs'
+import { Relay, checkTerminal, foregroundOf, isForegroundAsync, loadNative, mayWriteTerminal, nativePath, nonPtyPlan, openPty, ptyStdio, readSize, readTostop, setOutputOnly, tostopOf } from '../lib/pty.mjs'
 
 const srcDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 
@@ -66,6 +66,55 @@ test('readTostop reads tostop of the terminal on fd, and undefined for no termin
     assert.equal(readTostop(file), undefined)
   } finally {
     fs.closeSync(file)
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.closeSync(pty.slave)
+    fs.closeSync(pty.master)
+  }
+})
+
+test('readSize reads the size of the terminal on fd, and undefined for no terminal', { skip: process.platform !== 'darwin' }, () => {
+  const native = loadNative(nativePath(srcDir))
+  const pty = openPty(native, { cols: 77, rows: 33 })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'size-'))
+  const file = fs.openSync(path.join(dir, 'f'), 'w')
+  try {
+    assert.deepEqual(readSize(pty.slave), { rows: 33, columns: 77 })
+    // A write-only descriptor of the terminal (as `2>/dev/tty`).
+    const wo = fs.openSync(pty.path, 'w')
+    try {
+      assert.deepEqual(readSize(wo), { rows: 33, columns: 77 })
+    } finally {
+      fs.closeSync(wo)
+    }
+    assert.equal(readSize(file), undefined)
+  } finally {
+    fs.closeSync(file)
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.closeSync(pty.slave)
+    fs.closeSync(pty.master)
+  }
+})
+
+// The launcher reads fd 1 or 2, which Bun cannot pass to a child as its
+// stdin: read them in a child of the same runtime whose stdout and stderr
+// are the terminal.
+test('readSize reads fd 1 and 2', { skip: process.platform !== 'darwin' }, () => {
+  const native = loadNative(nativePath(srcDir))
+  const pty = openPty(native, { cols: 77, rows: 33 })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'size-'))
+  const wo = fs.openSync(pty.path, 'w')
+  try {
+    const out = path.join(dir, 'out')
+    const child = path.join(dir, 'child.mjs')
+    fs.writeFileSync(child, `import fs from 'node:fs'
+const { readSize } = await import(${JSON.stringify(pathToFileURL(path.join(srcDir, 'lib/pty.mjs')).href)})
+fs.writeFileSync(${JSON.stringify(out)}, JSON.stringify([readSize(1), readSize(2)]))
+`)
+    const r = spawnSync(process.execPath, [child], { stdio: ['ignore', pty.slave, wo], timeout: 10000 })
+    assert.equal(r.status, 0)
+    assert.deepEqual(JSON.parse(fs.readFileSync(out, 'utf8')), [{ rows: 33, columns: 77 }, { rows: 33, columns: 77 }])
+  } finally {
+    fs.closeSync(wo)
     fs.rmSync(dir, { recursive: true, force: true })
     fs.closeSync(pty.slave)
     fs.closeSync(pty.master)

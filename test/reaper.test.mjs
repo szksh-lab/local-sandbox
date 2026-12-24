@@ -233,7 +233,10 @@ test('reaper.pl refuses a launcher pid that is not alive or not a pid', { skip: 
   fs.writeFileSync(marker, '')
   try {
     const profile = `(version 1)(allow default)(deny signal)(allow signal (target same-sandbox))${denyMarker(marker)}`
-    for (const pid of ['', '0', '1', 'x', '-1', '99999999']) {
+    // A pid in the range whose process has ended (and has been reaped).
+    const ended = spawn('/usr/bin/true', [], { stdio: 'ignore' })
+    await new Promise((res) => ended.on('exit', res))
+    for (const pid of ['', '0', '1', 'x', '-1', '99999999', String(ended.pid)]) {
       const r = await runSandboxed(profile, ['/usr/bin/perl', path.join(lib, 'reaper.pl'), pid, marker])
       assert.deepEqual(r.lines, ['refused'], pid)
     }

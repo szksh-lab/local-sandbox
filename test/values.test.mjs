@@ -16,6 +16,7 @@ import {
   parseValue,
   resolveCommand,
   runCommand,
+  signReply,
   valueSpecErrors,
 } from '../lib/values.mjs'
 
@@ -214,4 +215,58 @@ test('gpgProgramFrom reads the keys git reads from git config', async () => {
   assert.equal(await programOf('[gpg]\n\tprogram\n[gpg]\n\tprogram = /a\n'), '')
   assert.equal(await programOf('[gpg]\n\tprogram =\n'), '')
   assert.equal(await programOf('[gpg]\n\tprogram = "/a\\nb"\n'), '/a\nb')
+})
+
+test('signReply adds the reason after what gpg printed, on a line of its own', () => {
+  const decode = (o) => ({
+    code: o.code,
+    stdout: Buffer.from(o.stdout, 'base64'),
+    stderr: Buffer.from(o.stderr, 'base64').toString(),
+  })
+  const result = (stderr) => ({ code: 1, stdout: Buffer.alloc(0), stderr: Buffer.from(stderr) })
+  // Ended with an exit code: gpg's stderr as it is.
+  assert.deepEqual(decode(signReply({ code: 2, stdout: Buffer.from('sig'), stderr: Buffer.from('bad key') }, undefined)), {
+    code: 2,
+    stdout: Buffer.from('sig'),
+    stderr: 'bad key',
+  })
+  assert.equal(decode(signReply(result(''), 'gpg was killed by SIGTERM')).stderr, 'local-sandbox: gpg: gpg was killed by SIGTERM\n')
+  assert.equal(
+    decode(signReply(result('partial\n'), 'gpg was killed by SIGTERM')).stderr,
+    'partial\nlocal-sandbox: gpg: gpg was killed by SIGTERM\n',
+  )
+  assert.equal(
+    decode(signReply(result('partial'), 'gpg was killed by SIGTERM')).stderr,
+    'partial\nlocal-sandbox: gpg: gpg was killed by SIGTERM\n',
+  )
+})
+
+test('signReply keeps the bytes of stdout and stderr', () => {
+  const stdout = Buffer.from([0x00, 0xff, 0xfe, 0x0a])
+  const stderr = Buffer.from([0xc3, 0x28, 0xff])
+  const r = signReply({ code: 0, stdout, stderr }, undefined)
+  assert.equal(r.code, 0)
+  assert.deepEqual(Buffer.from(r.stdout, 'base64'), stdout)
+  assert.deepEqual(Buffer.from(r.stderr, 'base64'), stderr)
+  const failed = signReply({ code: 1, stdout, stderr }, 'gpg failed')
+  assert.deepEqual(
+    Buffer.from(failed.stderr, 'base64'),
+    Buffer.concat([stderr, Buffer.from('\nlocal-sandbox: gpg: gpg failed\n')]),
+  )
+})
+
+test('signReply says why gpg could not start', async () => {
+  const dir = tmp()
+  const gpg = path.join(dir, 'gpg')
+  fs.writeFileSync(gpg, '#!/bin/sh\n', { mode: 0o644 })
+  // As the launcher's run: Buffers, and code 1 when err.code is not a number.
+  const r = await new Promise((resolve) => {
+    execFile(gpg, [], { encoding: 'buffer' }, (err, stdout, stderr) => {
+      resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout, stderr, err })
+    }).stdin?.end()
+  })
+  const reply = signReply(r, execFailure(r.err, gpg))
+  assert.equal(reply.code, 1)
+  assert.equal(Buffer.from(reply.stdout, 'base64').length, 0)
+  assert.equal(Buffer.from(reply.stderr, 'base64').toString(), `local-sandbox: gpg: cannot run ${gpg}: EACCES\n`)
 })

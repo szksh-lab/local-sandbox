@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { isUnder, sandboxMemorySources, slugOf } from '../lib/memory-source.mjs'
+import { makeTmpdir } from './tmpdir.mjs'
 
 // The real path: on macOS the tmpdir is under /var, a symlink to /private/var.
-const tmpdir = () => fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'memory-source-test-')))
+const tmpdir = () => fs.realpathSync.native(makeTmpdir('memory-source-test-'))
 const mkdirs = (...dirs) => {
   for (const d of dirs) fs.mkdirSync(d, { recursive: true })
 }

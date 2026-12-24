@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { deferSignals } from '../lib/signals.mjs'
+import { makeTmpdir } from './tmpdir.mjs'
 
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT']
 const moduleUrl = pathToFileURL(path.join(import.meta.dirname, '../lib/signals.mjs')).href
@@ -59,7 +59,7 @@ function runChild(script, lock, onReady) {
   })
 }
 
-const tmpdir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'signals-test-'))
+const tmpdir = () => makeTmpdir('signals-test-')
 
 for (const [name, before] of Object.entries(BEFORE)) {
   test(`a signal sent to itself in the section stops it after the section (${name})`, async () => {

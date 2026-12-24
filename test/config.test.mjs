@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { EMPTY_HISTORY, extraWriteRules, historyErrors, loadConfig, mergeConfig, mergeHistory, oauthCallbackPort, parseHistory, placesOf, resolveExtraWrite, scanExtraWrite, staticErrors, targetsOverlap, userConfigPath, writableRoots } from '../lib/config.mjs'
 import { ReplacedError } from '../lib/replace.mjs'
+import { makeTmpdir } from './tmpdir.mjs'
 
 const srcDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 function tmpHome() {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-config-')))
+  return fs.realpathSync(makeTmpdir('sbx-config-'))
 }
 
 function writeUser(home, obj) {

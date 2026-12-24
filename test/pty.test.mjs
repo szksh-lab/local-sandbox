@@ -283,6 +283,21 @@ test('drain waits while the output is being written to a slow terminal', { skip:
   assert.ok(took <= 400, `drain took ${took} ms`)
 })
 
+test('drain counts the quiet moment from the end of the last write to the terminal', { skip: process.platform !== 'darwin' }, async () => {
+  // One write of 40 ms, then nothing: the drain ends QUIET_MS after the
+  // write, not when it ends (the pty is read again only then).
+  const { stdout, relay, child } = run('echo x; sleep 2', { delay: 40 })
+  relay.start()
+  while (!stdout.text().includes('x')) await sleep(2)
+  const t = Date.now()
+  await relay.drain()
+  const took = Date.now() - t
+  child.kill('SIGKILL')
+  await exitOf(child)
+  await relay.close()
+  assert.ok(took >= 50 && took <= 400, `drain took ${took} ms`)
+})
+
 test('drain returns after a moment when a write to the terminal never ends', { skip: process.platform !== 'darwin' }, async () => {
   const { stdout, relay, child } = run('echo x; sleep 2', { delay: Infinity })
   relay.start()

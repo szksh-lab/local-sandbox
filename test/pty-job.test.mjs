@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
-import { EventEmitter } from 'node:events'
+import { spawn } from 'node:child_process'
+import { EventEmitter, once } from 'node:events'
 import os from 'node:os'
 import { PassThrough } from 'node:stream'
 import { test } from 'node:test'
-import { PtyJob, WATCH_MS, parseEvent } from '../lib/pty-job.mjs'
+import { PtyJob, WATCH_MS, parseEvent, processStopped } from '../lib/pty-job.mjs'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -32,11 +33,14 @@ class FakeRelay {
   }
 }
 
-function setup({ foreground = true, drainMs = 0, onStopSelf } = {}) {
+// isStopped(pid): what the check before the launcher stops tells (by default
+// that the command is stopped, as pty-session told).
+function setup({ foreground = true, drainMs = 0, onStopSelf, isStopped = async () => true } = {}) {
   const relay = new FakeRelay()
   relay.drainMs = drainMs
   const state = { foreground }
   const kills = []
+  const checks = []
   let stops = 0
   const helper = new EventEmitter()
   helper.pid = 500
@@ -49,10 +53,14 @@ function setup({ foreground = true, drainMs = 0, onStopSelf } = {}) {
       stops++
       onStopSelf?.(state)
     },
+    isStopped: (pid) => {
+      checks.push(pid)
+      return isStopped(pid)
+    },
   })
   const closed = job.attach(helper, events)
   const send = (line) => events.write(`${line}\n`)
-  return { relay, state, kills, stops: () => stops, helper, events, job, closed, send }
+  return { relay, state, kills, checks, stops: () => stops, helper, events, job, closed, send }
 }
 
 test('parseEvent reads the lines of pty-session', () => {
@@ -359,4 +367,140 @@ test('killAll ends the command group and the pty-session group', async () => {
   ])
   events.end()
   await closed
+})
+
+// macOS's waitpid may not tell a continue (kill -CONT from another terminal)
+// while the launcher drains: the check before it stops finds it.
+test('the launcher does not stop if the command is found running before it stops', async () => {
+  const { relay, kills, checks, stops, send, events, closed } = setup({ isStopped: async () => false })
+  send('pid 620')
+  send(`stop ${SIGTSTP}`)
+  await sleep(50)
+  assert.deepEqual(checks, [620])
+  assert.equal(stops(), 0)
+  assert.equal(relay.calls.at(-1), 'resume')
+  // The rest of the group continues too, as on fg.
+  assert.deepEqual(kills, [[-620, 'SIGCONT']])
+  events.end()
+  await closed
+})
+
+test('after bg the input stays held if the command is found running before the launcher stops', async () => {
+  const { relay, kills, stops, job, send, events, closed } = setup({ foreground: false, isStopped: async () => false })
+  send('pid 621')
+  send(`stop ${SIGTSTP}`)
+  await sleep(50)
+  assert.equal(stops(), 0)
+  assert.equal(relay.calls.at(-1), 'suspend')
+  assert.deepEqual(kills, [[-621, 'SIGCONT']])
+  job.end()
+  events.end()
+  await closed
+})
+
+test('the launcher stops if the check cannot tell whether the command is stopped', async () => {
+  const { kills, checks, stops, send, events, closed } = setup({ isStopped: async () => undefined })
+  send('pid 622')
+  send(`stop ${SIGTSTP}`)
+  await sleep(50)
+  assert.deepEqual(checks, [622])
+  assert.equal(stops(), 1)
+  // fg continues the command, as before.
+  assert.deepEqual(kills, [[-622, 'SIGCONT']])
+  events.end()
+  await closed
+})
+
+test('the command is not checked if its continue was told while draining', async () => {
+  const { checks, stops, send, events, closed } = setup({ drainMs: 100 })
+  send('pid 623')
+  send(`stop ${SIGTSTP}`)
+  await sleep(20)
+  send('cont')
+  await sleep(200)
+  assert.deepEqual(checks, [])
+  assert.equal(stops(), 0)
+  events.end()
+  await closed
+})
+
+// What happens while the check runs decides as it would while draining: the
+// result of the check is not used.
+test('a continue told while checking: the launcher does not stop', async () => {
+  let t
+  t = setup({
+    isStopped: async () => {
+      t.send('cont')
+      await sleep(50)
+      return true
+    },
+  })
+  t.send('pid 624')
+  t.send(`stop ${SIGTSTP}`)
+  await sleep(150)
+  assert.equal(t.stops(), 0)
+  assert.equal(t.relay.calls.at(-1), 'resume')
+  // The command runs: nothing continues it.
+  assert.deepEqual(t.kills, [])
+  t.events.end()
+  await t.closed
+})
+
+test('a stop told while checking: the later stop decides', async () => {
+  let t
+  let n = 0
+  t = setup({
+    drainMs: 20,
+    isStopped: async () => {
+      n++
+      if (n === 1) {
+        t.send(`stop ${SIGTSTP}`)
+        await sleep(50)
+        // Running at the first check: not used, the later stop decides.
+        return false
+      }
+      return true
+    },
+  })
+  t.send('pid 625')
+  t.send(`stop ${SIGTSTP}`)
+  await sleep(200)
+  assert.equal(n, 2)
+  assert.equal(t.stops(), 1)
+  assert.deepEqual(t.kills, [[-625, 'SIGCONT']])
+  t.events.end()
+  await t.closed
+})
+
+test('the command ended while checking: the launcher does not stop', async () => {
+  let t
+  t = setup({
+    isStopped: async () => {
+      t.job.end()
+      return false
+    },
+  })
+  t.send('pid 626')
+  t.send(`stop ${SIGTSTP}`)
+  await sleep(50)
+  assert.equal(t.stops(), 0)
+  assert.deepEqual(t.kills, [])
+  t.events.end()
+  await t.closed
+})
+
+test('processStopped tells the state of a process by ps', async () => {
+  const child = spawn('sleep', ['30'], { stdio: 'ignore' })
+  await once(child, 'spawn')
+  try {
+    process.kill(child.pid, 'SIGSTOP')
+    assert.equal(await processStopped(child.pid), true)
+    process.kill(child.pid, 'SIGCONT')
+    assert.equal(await processStopped(child.pid), false)
+  } finally {
+    child.kill('SIGKILL')
+  }
+  await once(child, 'exit')
+  // Gone (a zombie no more): ps prints nothing.
+  assert.equal(await processStopped(child.pid), undefined)
 })

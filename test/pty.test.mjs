@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { TermFilter } from '../lib/term-filter.mjs'
 import { Relay, foregroundOf, loadNative, nativePath, nonPtyPlan, openPty, ptyStdio, setOutputOnly } from '../lib/pty.mjs'
 
 const srcDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
@@ -140,12 +141,12 @@ test('nonPtyPlan gives /dev/null for a terminal stdin and output ptys for termin
   assert.deepEqual(nonPtyPlan({ stdin: t(5), stdout: no, stderr: no }), { stdin: 'ignore', stdout: 'inherit', stderr: 'inherit', ptys: [] })
 })
 
-function runOutput(script, { size = { columns: 90, rows: 25 }, onResize } = {}) {
+function runOutput(script, { size = { columns: 90, rows: 25 }, onResize, filter } = {}) {
   const native = loadNative(nativePath(srcDir))
   const pty = openPty(native, { cols: size.columns, rows: size.rows, mode: 'w' })
   setOutputOnly(pty.slave)
   const stdout = new FakeOutput()
-  const relay = new Relay({ native, master: pty.master, output: stdout, size, onResize })
+  const relay = new Relay({ native, master: pty.master, output: stdout, size, onResize, filter })
   const child = spawn('/bin/bash', ['-c', script], { stdio: ['ignore', pty.slave, pty.slave], detached: true })
   fs.closeSync(pty.slave)
   return { stdout, relay, child }
@@ -187,4 +188,17 @@ test('an output pty is resized, and onResize is called only when the size change
   await relay.close()
   assert.equal(code, 0)
   assert.match(stdout.text(), /20 50/)
+})
+
+test('an output pty with a filter writes only what the filter passes', { skip: process.platform !== 'darwin' }, async () => {
+  const filter = new TermFilter()
+  // A query, colored text, and an OSC split by a pause (two reads), never ended.
+  const { stdout, relay, child } = runOutput("printf 'a\\033[6nb\\033[31mc\\033[m\\n\\033]0;'; sleep 0.2; printf 'title\\n'", { filter })
+  relay.start()
+  const code = await new Promise((resolve) => child.on('exit', resolve))
+  await relay.waitEnd(1000)
+  await relay.close()
+  assert.equal(code, 0)
+  assert.equal(stdout.text(), 'ab\x1b[31mc\x1b[m\n')
+  assert.deepEqual(filter.stats(), { count: 2, samples: ['\\x1B[6n', '\\x1B]0;title\\x0A'] })
 })

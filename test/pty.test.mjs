@@ -218,17 +218,33 @@ test('the terminal mode is not changed in the background, where the outer shell 
   assert.deepEqual(stdin.raw, [true])
 })
 
-test('drain waits until the output is quiet, at most a moment', { skip: process.platform !== 'darwin' }, async () => {
-  const { stdout, relay, child } = run('echo first; sleep 0.05; echo second; sleep 2')
+test('drain waits while output keeps coming, until it is quiet', { skip: process.platform !== 'darwin' }, async () => {
+  // Output every 10 ms for about 100 ms, then nothing.
+  const { stdout, relay, child } = run('for i in 1 2 3 4 5 6 7 8 9 10; do echo "line$i"; /bin/sleep 0.01; done; echo last; sleep 2')
   relay.start()
-  await sleep(10)
+  await sleep(20)
   const t = Date.now()
   await relay.drain()
-  assert.ok(Date.now() - t <= 400)
+  const took = Date.now() - t
   child.kill('SIGKILL')
   await exitOf(child)
   await relay.close()
-  assert.match(stdout.text(), /first/)
+  assert.ok(took >= 60, `drain returned after ${took} ms, while output still came`)
+  assert.ok(took <= 400, `drain took ${took} ms`)
+  assert.match(stdout.text(), /last/)
+})
+
+test('drain returns after a moment when the output never stops', { skip: process.platform !== 'darwin' }, async () => {
+  const { relay, child } = run('while :; do echo x; /bin/sleep 0.005; done')
+  relay.start()
+  await sleep(20)
+  const t = Date.now()
+  await relay.drain()
+  const took = Date.now() - t
+  child.kill('SIGKILL')
+  await exitOf(child)
+  await relay.close()
+  assert.ok(took >= 150 && took <= 400, `drain took ${took} ms`)
 })
 
 test('nonPtyPlan gives /dev/null for a terminal stdin and output ptys for terminal outputs', () => {

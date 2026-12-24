@@ -48,10 +48,10 @@ function run(script, { onEvent = () => {}, defines = [] } = {}) {
     })
   }
   read()
-  // The helper's copy of fd 3 is closed: only the program's is left.
+  // When the other end of fd 3 (the cleanup socket) closes.
   const reaperEnd = new Promise((resolve) => {
     child.stdio[3].on('data', () => {})
-    child.stdio[3].on('close', resolve)
+    child.stdio[3].on('close', () => resolve(Date.now()))
   })
   const events = []
   const lines = new Promise((resolve) => {
@@ -62,18 +62,18 @@ function run(script, { onEvent = () => {}, defines = [] } = {}) {
     })
     rl.on('close', resolve)
   })
-  const done = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })))
+  const done = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal, exitAt: Date.now() })))
   return {
     result: (async () => {
       const exit = await done
       await lines
-      await reaperEnd
+      const reaperClosedAt = await reaperEnd
       await new Promise((resolve) => setTimeout(resolve, 100))
       closed = true
       try {
         fs.closeSync(pty.master)
       } catch {}
-      return { ...exit, events, output }
+      return { ...exit, reaperClosedAt, events, output }
     })(),
   }
 }
@@ -109,6 +109,14 @@ test('the program leads the foreground group of the pty, gets fd 3 but not fd 4'
   assert.deepEqual([Number(m[1]), Number(m[2]), Number(m[3])], [pid, pid, pid])
   assert.match(r.output, /fd3-open/)
   assert.match(r.output, /fd4-closed/)
+})
+
+test("pty-session closes its copy of fd 3: it closes when the program's does", { skip }, async () => {
+  const { result } = run('exec 3>&-; sleep 1')
+  const r = await result
+  assert.equal(r.code, 0)
+  // Before the helper ends (with the program, a second later).
+  assert.ok(r.exitAt - r.reaperClosedAt > 500, `fd 3 closed ${r.exitAt - r.reaperClosedAt} ms before the exit`)
 })
 
 test('SIGTSTP to the group stops the program (its group is not orphaned), and SIGCONT continues it', { skip }, async () => {

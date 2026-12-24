@@ -272,6 +272,24 @@ test('Ctrl-C and Ctrl-\\ while the launcher prepares to stop are dropped, and th
   await closed
 })
 
+test('Ctrl-C is dropped while the launcher prepares to stop after a second stop', async () => {
+  const sent = []
+  const { kills, stops, job, send, events, closed } = setup({ drainMs: 100, onStopSelf: () => sent.push(kills.length) })
+  send('pid 615')
+  send(`stop ${SIGTSTP}`)
+  await sleep(20)
+  send(`stop ${SIGTSTP}`)
+  // The drain of the first stop ends (and gives up) while that of the second goes on.
+  await sleep(100)
+  job.signal('SIGINT')
+  await sleep(100)
+  assert.equal(stops(), 1)
+  assert.equal(sent[0], 0)
+  assert.deepEqual(kills, [[-615, 'SIGCONT']])
+  events.end()
+  await closed
+})
+
 test('a signal while the launcher is stopped is passed after it continues', async () => {
   let job
   const { kills, stops, send, events, closed, job: j } = setup({ onStopSelf: () => job.signal('SIGINT') })

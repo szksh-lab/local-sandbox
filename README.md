@@ -424,6 +424,8 @@ sudo apparmor_parser -r /etc/apparmor.d/local-sandbox-bwrap
 - Unix sockets cannot be used (ssh-agent, docker, D-Bus), nor can the kernel's keyrings
 - Processes of the sandbox do not see others. When the command ends, or the launcher is killed, the kernel ends them all: there is no cleanup process, and nothing is left for `sbx-ps` to find. `FOUND_BY` of `sbx-ps` is `tree`: a descendant of the `bwrap` the launcher started
 - What is mounted outside while the sandbox runs (sshfs, a disk) is not seen in it until you start again
+- gpg cannot ask for a passphrase in the terminal while the sandbox uses it (`GPG_TTY` is ignored in pty mode): the sandbox would get some of the keys. Signing works if gpg-agent has the passphrase already (sign something outside first), or with a graphical pinentry
+- When the records of `aqua policy allow` changed outside, starting a sandbox takes them away from the sandboxes already running. Start those again
 - `SHELL` in the sandbox is zsh if `/bin/zsh` exists, else bash
 - `env`, `claudeEnv`, `setEnv` and `placeholderEnv` cannot have names starting with `LD_`, or `GLIBC_TUNABLES`
 - `mcpOAuth` opens the browser with `xdg-open`. Where there is none, open the URL it prints

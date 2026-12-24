@@ -311,6 +311,11 @@ int main(int argc, char **argv) {
   int children = signalfd(-1, &chld, SFD_CLOEXEC | SFD_NONBLOCK);
   if (children < 0) fail("signalfd");
 
+  // Blocked until the child has the defaults back: a signal the launcher sent
+  // already would be dropped while it is ignored.
+  sigset_t all, before;
+  sigfillset(&all);
+  if (sigprocmask(SIG_BLOCK, &all, &before) < 0) fail("sigprocmask");
   pid_t child = fork();
   if (child < 0) fail("fork");
   if (child == 0) {
@@ -320,11 +325,13 @@ int main(int argc, char **argv) {
     if (pty) tcsetpgrp(STDIN_FILENO, getpid());
     close(CONTROL);
     for (size_t i = 0; i < n_ignored; i++) signal(ignored[i], SIG_DFL);
-    sigprocmask(SIG_UNBLOCK, &chld, NULL);
+    sigdelset(&before, SIGCHLD);
+    sigprocmask(SIG_SETMASK, &before, NULL);
     execv(args[0], args);
     fprintf(stderr, "sandbox: cannot run %s: %s\n", args[0], strerror(errno));
     _exit(127);
   }
+  if (sigprocmask(SIG_SETMASK, &before, NULL) < 0) fail("sigprocmask");
   // EACCES: the child has exec'd (it did setpgid itself). ESRCH: it has
   // already ended.
   if (setpgid(child, child) < 0 && errno != EACCES && errno != ESRCH) fail("setpgid");

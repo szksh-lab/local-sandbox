@@ -48,6 +48,10 @@ async function inner(command, { onLine = () => {}, sign = async () => ({}), writ
   const told = new Promise((resolve) => child.stdio[3].on('close', resolve))
   const code = await new Promise((resolve) => child.on('close', resolve))
   await told
+  // The relay of signing: in a sandbox it ends with the PID namespace.
+  try {
+    process.kill(-child.pid, 'SIGKILL')
+  } catch {}
   return { code, lines, output }
 }
 
@@ -75,6 +79,15 @@ test('inner-session signals the command, and tells when it stops and continues',
     },
   })
   assert.deepEqual(r, { code: 5, lines: ['started', `stop ${SIGSTOP}`, 'cont'], output: 'ready\nint\n' })
+})
+
+test('inner-session loses no signal sent before the command started', { skip }, async () => {
+  for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+    for (let i = 0; i < 15; i++) {
+      const r = await inner(['/bin/sleep', '0.3'], { stop: (c) => signalSender(c.stdio[3])(sig) })
+      assert.equal(r.code, code)
+    }
+  }
 })
 
 test('inner-session lets the command write only below the paths given, not to a named pipe elsewhere', { skip }, async () => {

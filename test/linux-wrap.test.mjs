@@ -4,6 +4,7 @@ import { completeCommand, quote, splitWords, tooManyMessage } from '../lib/linux
 
 const APPLY = '/opt/ls/libexec/apply-seccomp'
 const filesystem = {
+  shown: ['/home/u/a b', '/home/u/gone'],
   dirs: ['/home/u', '/home/u/.config'],
   symlinks: [{ path: '/home/u/repos', target: '/data/it\'s' }],
   readOnly: ['/home/u', '/run/user'],
@@ -28,7 +29,8 @@ test('adds the mounts before /dev, the IPC namespace and the directory', () => {
   assert.deepEqual(r.writable, ['/home/u/w'])
   assert.deepEqual(r.options, [
     ...HEAD,
-    ...MOUNTS,
+    // What is shown may be gone: '--ro-bind-try'.
+    ...MOUNTS.map((w, i) => (i === 5 ? '--ro-bind-try' : w)),
     ...['--dir', '/home/u', '--dir', '/home/u/.config', '--symlink', "/data/it's", '/home/u/repos', '--remount-ro', '/home/u', '--remount-ro', '/run/user'],
     ...TAIL,
     ...['--unshare-ipc', '--chdir', '/home/u/work'],

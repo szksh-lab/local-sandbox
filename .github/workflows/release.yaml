@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: The version to release (e.g. v0.1.0). The workflow creates the tag
+        description: The version to release (e.g. v0.1.0). The workflow creates the tag if it does not exist
         required: true
         type: string
 permissions: {}
@@ -31,10 +31,15 @@ jobs:
             echo "::error::The version must be like v0.1.0"
             exit 1
           fi
+          # The tag may exist if it is of this commit: a maintainer pushed it,
+          # or this is a rerun.
           refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$VERSION" --jq '.[].ref')
           if grep -qxF "refs/tags/$VERSION" <<<"$refs"; then
-            echo "::error::The tag $VERSION exists"
-            exit 1
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$VERSION" --jq .sha)
+            if [ "$sha" != "$GITHUB_SHA" ]; then
+              echo "::error::The tag $VERSION exists and is of another commit ($sha)"
+              exit 1
+            fi
           fi
         env:
           VERSION: ${{ inputs.version }}
@@ -78,10 +83,17 @@ jobs:
         with:
           name: dist
           path: dist
-      # Fails if the tag exists. `gh release create` alone would use a tag pushed
-      # after the validate job, which may be of another commit.
-      - name: Create the tag
-        run: gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$VERSION" -f sha="$GITHUB_SHA"
+      # `gh release create` alone would use a tag pushed after the validate job,
+      # which may be of another commit.
+      - name: Create the tag, or check that the existing one is of this commit
+        run: |
+          if ! gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$VERSION" -f sha="$GITHUB_SHA"; then
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$VERSION" --jq .sha)
+            if [ "$sha" != "$GITHUB_SHA" ]; then
+              echo "::error::The tag $VERSION is of another commit ($sha)"
+              exit 1
+            fi
+          fi
         env:
           VERSION: ${{ inputs.version }}
           GH_TOKEN: ${{ github.token }}

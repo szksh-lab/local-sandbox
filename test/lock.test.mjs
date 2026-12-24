@@ -171,6 +171,7 @@ test('throws at once when the lock cannot be created for another reason', async 
 //   waitSent: fn prints ready and stays until the parent creates the file sent
 //   leaveFile: fn puts a file in the lock, so that removing it fails
 //   fail: fn throws
+//   failUndefined: fn throws undefined
 // fn prints ran. onSignal and onRemoveError wait a little and then print what
 // they got, so that the line is lost if withLock does not wait for them.
 const CHILD = `
@@ -197,13 +198,14 @@ try {
     }
     out('ran')
     if (o.fail) throw new Error('work failed')
+    if (o.failUndefined) throw undefined
     return 'value'
   }, {
     signals: ${JSON.stringify(SIGNALS)},
     timeoutMs: o.timeoutMs ?? ${LONG},
-    onSignal: async (sig, { error, rmError }) => {
+    onSignal: async (sig, { error, rmError, failed }) => {
       await new Promise((r) => setTimeout(r, 50))
-      out(\`signal \${sig} error=\${error?.message ?? '-'} rm=\${rmError?.code ?? '-'}\`)
+      out(\`signal \${sig} failed=\${failed} error=\${error?.message ?? '-'} rm=\${rmError?.code ?? '-'}\`)
     },
     // Never called when a signal stops it: the lines would be lost then.
     onRemoveError: async (rmError) => {
@@ -213,7 +215,7 @@ try {
   })
   out('returned ' + got)
 } catch (e) {
-  out('threw ' + (e.code ?? e.message))
+  out('threw ' + (e?.code ?? e?.message))
 }
 `
 
@@ -239,7 +241,7 @@ for (const awaitChild of [false, true]) {
     const lock = path.join(tmpdir(), 'lock')
     const r = await runChild(lock, { awaitChild, self: ['SIGTERM'] })
     assert.equal(r.signal, 'SIGTERM')
-    assert.equal(r.out, 'ran\nsignal SIGTERM error=- rm=-\n')
+    assert.equal(r.out, 'ran\nsignal SIGTERM failed=false error=- rm=-\n')
     assert.equal(fs.existsSync(lock), false)
   })
 }
@@ -252,7 +254,7 @@ for (const sig of SIGNALS) {
       fs.writeFileSync(`${lock}.sent`, '')
     })
     assert.equal(r.signal, sig)
-    assert.equal(r.out, `ready\nran\nsignal ${sig} error=- rm=-\n`)
+    assert.equal(r.out, `ready\nran\nsignal ${sig} failed=false error=- rm=-\n`)
     assert.equal(fs.existsSync(lock), false)
   })
 }
@@ -261,7 +263,7 @@ test('a signal wins over the error of fn, which goes to onSignal', async () => {
   const lock = path.join(tmpdir(), 'lock')
   const r = await runChild(lock, { self: ['SIGINT'], fail: true })
   assert.equal(r.signal, 'SIGINT')
-  assert.equal(r.out, 'ran\nsignal SIGINT error=work failed rm=-\n')
+  assert.equal(r.out, 'ran\nsignal SIGINT failed=true error=work failed rm=-\n')
   assert.equal(fs.existsSync(lock), false)
 })
 
@@ -269,7 +271,7 @@ test('a signal wins over the error of removing the lock, which goes to onSignal'
   const lock = path.join(tmpdir(), 'lock')
   const r = await runChild(lock, { self: ['SIGINT'], leaveFile: true })
   assert.equal(r.signal, 'SIGINT')
-  assert.equal(r.out, 'ran\nsignal SIGINT error=- rm=ENOTEMPTY\n')
+  assert.equal(r.out, 'ran\nsignal SIGINT failed=false error=- rm=ENOTEMPTY\n')
   assert.equal(fs.existsSync(path.join(lock, 'f')), true)
 })
 
@@ -277,7 +279,16 @@ test('a signal wins over both errors, which go to onSignal apart', async () => {
   const lock = path.join(tmpdir(), 'lock')
   const r = await runChild(lock, { self: ['SIGINT'], leaveFile: true, fail: true })
   assert.equal(r.signal, 'SIGINT')
-  assert.equal(r.out, 'ran\nsignal SIGINT error=work failed rm=ENOTEMPTY\n')
+  assert.equal(r.out, 'ran\nsignal SIGINT failed=true error=work failed rm=ENOTEMPTY\n')
+  assert.equal(fs.existsSync(path.join(lock, 'f')), true)
+})
+
+// fn's error is then undefined itself: failed tells that fn threw.
+test('a signal wins over fn throwing undefined and the error of removing the lock', async () => {
+  const lock = path.join(tmpdir(), 'lock')
+  const r = await runChild(lock, { self: ['SIGINT'], leaveFile: true, failUndefined: true })
+  assert.equal(r.signal, 'SIGINT')
+  assert.equal(r.out, 'ran\nsignal SIGINT failed=true error=- rm=ENOTEMPTY\n')
   assert.equal(fs.existsSync(path.join(lock, 'f')), true)
 })
 
@@ -289,7 +300,7 @@ test('of two signals, the first one stops it', async () => {
   const lock = path.join(tmpdir(), 'lock')
   const r = await runChild(lock, { self: ['SIGTERM', 'SIGINT'] })
   assert.equal(r.signal, 'SIGTERM')
-  assert.equal(r.out, 'ran\nsignal SIGTERM error=- rm=-\n')
+  assert.equal(r.out, 'ran\nsignal SIGTERM failed=false error=- rm=-\n')
   assert.equal(fs.existsSync(lock), false)
 })
 

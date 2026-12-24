@@ -428,6 +428,7 @@ The launcher never refreshes the claude.ai token; it reads the keychain again wh
 | `~/repos/src/github.com/` and so on | the outside repos | readable, not writable (except `extraWrite`) |
 
 - Each launcher writes the zsh startup files of its sandbox in a directory of its own, so that a zsh started in a sandbox uses the values (the signing socket, the organizations, PATH) of the launcher that started it, not those of the last one started. The directories of launchers that were killed are removed at the next start
+- The signing socket is also a path of its own for each start (`~/.local/state/local-sandbox/sign-<pid>-<random>.sock`), so that the processes left by a killed launcher cannot use the signing server of a later launcher that gets the same pid. The sockets of launchers that are no longer running, including `sign-<pid>.sock` of older versions, are removed at the next start
 - `~/.local/state/local-sandbox/zdotdir/.zshenv` and `.zshrc` were shared by all the sandboxes of older versions. They are no longer written. Remove them once no process of an older version is left (see "Checking for processes of old versions")
 
 ## MCP servers

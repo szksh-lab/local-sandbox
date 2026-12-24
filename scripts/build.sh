@@ -26,8 +26,10 @@ bun build --compile --target=bun-darwin-arm64 \
   --define LOCAL_SANDBOX_COMPILED=true \
   lib/main.mjs --outfile "$out/libexec/local-sandbox"
 clang -O2 -Wall -Werror -arch arm64 -mmacosx-version-min=13.0 -o "$out/libexec/sandbox-check" lib/sandbox-check.c
+clang -O2 -Wall -Werror -arch arm64 -mmacosx-version-min=13.0 -o "$out/libexec/pty-session" lib/pty-session.c
 codesign --verify "$out/libexec/local-sandbox"
 codesign --verify "$out/libexec/sandbox-check"
+codesign --verify "$out/libexec/pty-session"
 
 cp bin/sclaude bin/sbx bin/sbx-ps "$out/bin/"
 cp lib/start.sh lib/inner.sh lib/reaper.pl lib/gh lib/gpg-sign "$out/lib/"

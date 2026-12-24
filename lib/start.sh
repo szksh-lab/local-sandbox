@@ -27,7 +27,7 @@ esac
 
 # 2. Its files must be its own, not links out of it. Without the jar, srt
 # would look for npm outside the sandbox.
-for f in VERSION config.json lib lib/gh lib/gpg-sign lib/inner.sh lib/pty.node lib/reaper.pl lib/srt-proxy-agent.jar libexec libexec/local-sandbox; do
+for f in VERSION config.json lib lib/gh lib/gpg-sign lib/inner.sh lib/pty.node lib/reaper.pl lib/srt-proxy-agent.jar libexec libexec/local-sandbox libexec/pty-session; do
   [ -e "$root/$f" ] || die "$root/$f is missing. Install the whole archive (see README)"
   [ "$(/bin/realpath "$root/$f")" = "$root/$f" ] || die "$root/$f points outside the install directory"
 done

@@ -136,6 +136,64 @@ test('stop waits for the writes at most timeoutMs; a failed write is logged and 
   assert.match(logs[0], /auto-wrap could not be turned on before stopping: write EIO/)
 })
 
+test('the attributes and G0 are reset before stopping and written again as the command left them on fg', async () => {
+  const o = pty(1, `${E}[?7l${E}[31m${E}[1m${E}(0`)
+  const logs = []
+  const modes = new SuspendModes({ outPtys: [o], log: (...a) => logs.push(a.join(' ')) })
+  await modes.stop({ foreground: true })
+  modes.resume({ foreground: true })
+  assert.deepEqual(o.relay.events, ['hold', `${E}[?7h${E}[0m${E}(B`, `${E}[?7l${E}[0m${E}[31m${E}[1m${E}(0`, 'release'])
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(logs, ['output pty of fd 1: auto-wrap, sgr, charset turned on before stopping', 'output pty of fd 1: auto-wrap, sgr, charset turned off again on going on'])
+
+  // Only the attributes, only G0.
+  for (const [out, stop, resume] of [
+    [`${E}[8m`, `${E}[0m`, `${E}[0m${E}[8m`],
+    [`${E}(0`, `${E}(B`, `${E}(0`],
+    [`${E}[31m${E}[0m${E}(0${E}(B`, undefined, undefined],
+  ]) {
+    const p = pty(1, out)
+    const m = new SuspendModes({ outPtys: [p] })
+    await m.stop({ foreground: true })
+    m.resume({ foreground: true })
+    assert.deepEqual(p.relay.events, stop === undefined ? ['hold', 'release'] : ['hold', stop, resume, 'release'], JSON.stringify(out))
+  }
+})
+
+test('the attributes and G0 are reset at each stop in the foreground, and written again from the state then', async () => {
+  const o = pty(1, `${E}[31m`)
+  const modes = new SuspendModes({ outPtys: [o] })
+  await modes.stop({ foreground: true })
+  modes.resume({ foreground: false })
+  // In the background (bg) the command changes them again, or resets them.
+  o.filter.push(Buffer.from(`${E}[1m${E}(0`))
+  await modes.stop({ foreground: true })
+  modes.resume({ foreground: true })
+  assert.deepEqual(o.relay.events, ['hold', `${E}[0m`, 'release', 'hold', `${E}[0m${E}(B`, `${E}[0m${E}[31m${E}[1m${E}(0`, 'release'])
+
+  // Reset by the command since: the defaults are written all the same, in
+  // case the outer shell changed them while stopped.
+  const p = pty(1, `${E}[31m${E}(0`)
+  const m2 = new SuspendModes({ outPtys: [p] })
+  await m2.stop({ foreground: true })
+  m2.resume({ foreground: false })
+  p.filter.push(Buffer.from(`${E}[0m${E}(B`))
+  await m2.stop({ foreground: false })
+  m2.resume({ foreground: true })
+  assert.deepEqual(p.relay.events, ['hold', `${E}[0m${E}(B`, 'release', 'hold', `${E}[0m${E}(B`, 'release'])
+})
+
+test('unknown attributes and G0 are written as the defaults on fg, and logged', async () => {
+  const o = pty(1, `${E}[31m${E}(0${E}8`)
+  const logs = []
+  const modes = new SuspendModes({ outPtys: [o], log: (...a) => logs.push(a.join(' ')) })
+  await modes.stop({ foreground: true })
+  modes.resume({ foreground: true })
+  // ESC 8 does not count as ?7 for Ctrl-Z (only restore() at the end).
+  assert.deepEqual(o.relay.events, ['hold', `${E}[0m${E}(B`, `${E}[0m${E}(B`, 'release'])
+  assert.ok(logs.includes('output pty of fd 1: sgr, charset set to the defaults, not as the command left them: unknown after ESC 8 or too many SGRs'), logs.join('\n'))
+})
+
 test('finish releases the output and turns nothing off again', async () => {
   const o = pty(1, `${E}[?7l`)
   const modes = new SuspendModes({ outPtys: [o] })

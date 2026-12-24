@@ -593,3 +593,84 @@ test('a chunk writing nothing adds nothing, and the link is started again later'
   assert.equal(push(`;${ST}b`), `${CLOSE}b`)
   assert.equal(f.end().length, 0)
 })
+
+test('sgrReplay gives the SGRs passed since the last reset, as they were', () => {
+  for (const [s, replay] of [
+    ['', ''],
+    [`${E}[31m`, `${E}[31m`],
+    [`${E}[31m${E}[1m`, `${E}[31m${E}[1m`],
+    [`${E}[38:5:1m${E}[4:3m`, `${E}[38:5:1m${E}[4:3m`],
+    [`${E}[31m${E}[0m`, ''],
+    [`${E}[31m${E}[m${E}[1m`, `${E}[1m`],
+    // A reset first: what came before no longer counts.
+    [`${E}[31m${E}[0;1m`, `${E}[0;1m`],
+    [`${E}[31m${E}[;4m`, `${E}[;4m`],
+    // A reset last is kept as it is: replaying it does the same.
+    [`${E}[1m${E}[31;0m`, `${E}[1m${E}[31;0m`],
+    // Removed sequences do not count.
+    [`${E}[31m${E}[?1049h${E}[0`, `${E}[31m`],
+  ]) {
+    const f = new TermFilter()
+    f.push(Buffer.from(s, 'latin1'))
+    assert.equal(f.sgrReplay(), replay, JSON.stringify(s))
+  }
+  // Split between chunks.
+  const f = new TermFilter()
+  f.push(Buffer.from(`${E}[3`))
+  f.push(Buffer.from(`1m`))
+  assert.equal(f.sgrReplay(), `${E}[31m`)
+})
+
+test('sgrReplay is unknown over 4096 bytes and after ESC 8 / ESC[u, until a reset', () => {
+  const f = new TermFilter()
+  // chalk closes each attribute and writes no ESC[0m: 10 bytes a time.
+  for (let i = 0; i < 409; i++) f.push(Buffer.from(`${E}[31ma${E}[39m`))
+  assert.equal(f.sgrReplay(), `${E}[31m${E}[39m`.repeat(409))
+  f.push(Buffer.from(`${E}[31ma${E}[39m`))
+  assert.equal(f.sgrReplay(), undefined)
+  f.push(Buffer.from(`${E}[1m`))
+  assert.equal(f.sgrReplay(), undefined)
+  f.push(Buffer.from(`${E}[0;32m`))
+  assert.equal(f.sgrReplay(), `${E}[0;32m`)
+  for (const restore of [`${E}8`, `${E}[u`]) {
+    const g = new TermFilter()
+    g.push(Buffer.from(`${E}[31m${restore}`))
+    assert.equal(g.sgrReplay(), undefined, JSON.stringify(restore))
+    g.push(Buffer.from(`${E}[1m`))
+    assert.equal(g.sgrReplay(), undefined)
+    g.push(Buffer.from(`${E}[m${E}[1m`))
+    assert.equal(g.sgrReplay(), `${E}[1m`)
+  }
+})
+
+test('charsetReplay gives the last G0 passed, unknown after ESC 8 until the next', () => {
+  const f = new TermFilter()
+  assert.equal(f.charsetReplay(), `${E}(B`)
+  f.push(Buffer.from(`${E}(0`))
+  assert.equal(f.charsetReplay(), `${E}(0`)
+  // G1 is not tracked.
+  f.push(Buffer.from(`${E})B`))
+  assert.equal(f.charsetReplay(), `${E}(0`)
+  f.push(Buffer.from(`${E}(B`))
+  assert.equal(f.charsetReplay(), `${E}(B`)
+  f.push(Buffer.from(`${E}(0${E}8`))
+  assert.equal(f.charsetReplay(), undefined)
+  f.push(Buffer.from(`${E}(A`))
+  assert.equal(f.charsetReplay(), `${E}(A`)
+})
+
+test('sgrChanged and charsetChanged judge as restore does, and reading them changes nothing', () => {
+  const f = new TermFilter()
+  assert.deepEqual([f.sgrChanged, f.charsetChanged], [false, false])
+  f.push(Buffer.from(`${E}[31m${E}(0`))
+  assert.deepEqual([f.sgrChanged, f.charsetChanged], [true, true])
+  assert.deepEqual([f.sgrChanged, f.charsetChanged], [true, true])
+  assert.deepEqual(restored(f), [`${E}[0m${E}(B`, ['sgr', 'charset']])
+  f.push(Buffer.from(`${E}[0m${E}(B`))
+  assert.deepEqual([f.sgrChanged, f.charsetChanged], [false, false])
+  // A failed write: they may be changed, but what the command meant stays.
+  f.push(Buffer.from(`${E}[1m`))
+  f.taint()
+  assert.deepEqual([f.sgrChanged, f.charsetChanged], [true, true])
+  assert.deepEqual([f.sgrReplay(), f.charsetReplay()], [`${E}[1m`, `${E}(B`])
+})

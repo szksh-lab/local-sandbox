@@ -90,6 +90,14 @@ done
 
 # 5. Run the launcher.
 export SBX_WORKDIR="$workdir"
+# Started with SIGHUP ignored (nohup sbx ...): tell the launcher, which
+# cannot see it (a handler of its own would undo it). bash keeps an ignored
+# SIGHUP and perl inherits it. Without an environment: PERL5OPT and the like.
+if /usr/bin/env -i /usr/bin/perl -e 'exit((($SIG{HUP} // "") eq "IGNORE") ? 0 : 1)' </dev/null >/dev/null 2>&1; then
+  export SBX_NOHUP=1
+else
+  unset SBX_NOHUP
+fi
 cd "$root"
 case $mode in
 claude)

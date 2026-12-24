@@ -6,7 +6,7 @@ import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { TermFilter } from '../lib/term-filter.mjs'
-import { Relay, foregroundOf, loadNative, nativePath, nonPtyPlan, openPty, ptyStdio, setOutputOnly } from '../lib/pty.mjs'
+import { Relay, foregroundOf, loadNative, nativePath, nonPtyPlan, openPty, ptyStdio, setOutputOnly, terminalGone } from '../lib/pty.mjs'
 
 const srcDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 
@@ -201,4 +201,56 @@ test('an output pty with a filter writes only what the filter passes', { skip: p
   assert.equal(code, 0)
   assert.equal(stdout.text(), 'ab\x1b[31mc\x1b[m\n')
   assert.deepEqual(filter.stats(), { count: 2, samples: ['\\x1B[6n', '\\x1B]0;title\\x0A'] })
+})
+
+test('terminalGone is true only once the other side of the terminal is closed', { skip: process.platform !== 'darwin' }, async () => {
+  const native = loadNative(nativePath(srcDir))
+  const pty = openPty(native, { cols: 80, rows: 24 })
+  try {
+    // The positions of the child: the launcher passes its own 0 to 2 there.
+    assert.equal(await terminalGone({ 0: pty.slave }), false)
+    assert.equal(await terminalGone({ 1: pty.slave }), false)
+    fs.closeSync(pty.master)
+    pty.master = undefined
+    assert.equal(await terminalGone({ 0: pty.slave }), true)
+    assert.equal(await terminalGone({ 1: pty.slave, 2: pty.slave }), true)
+  } finally {
+    for (const fd of [pty.master, pty.slave]) {
+      if (fd !== undefined) fs.closeSync(fd)
+    }
+  }
+})
+
+test('terminalGone is false for no descriptor and for one that is no terminal', async () => {
+  assert.equal(await terminalGone({}), false)
+  const d = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || '/tmp'), 'gone-'))
+  const fd = fs.openSync(path.join(d, 'f'), 'w')
+  try {
+    assert.equal(await terminalGone({ 1: fd }), false)
+  } finally {
+    fs.closeSync(fd)
+    fs.rmSync(d, { recursive: true })
+  }
+})
+
+test('the relay calls onTerminalLost when the terminal output fails or its input ends', { skip: process.platform !== 'darwin' }, async () => {
+  const native = loadNative(nativePath(srcDir))
+  const pty = openPty(native, { cols: 90, rows: 25 })
+  const stdin = new FakeInput()
+  const stdout = new FakeOutput()
+  let lost = 0
+  const relay = new Relay({ native, master: pty.master, input: stdin, output: stdout, onTerminalLost: () => lost++ })
+  try {
+    relay.start()
+    stdout.emit('error', Object.assign(new Error('write EIO'), { code: 'EIO' }))
+    assert.equal(lost, 1)
+    // Once for the output: it is dropped afterwards.
+    stdout.emit('error', Object.assign(new Error('write EIO'), { code: 'EIO' }))
+    assert.equal(lost, 1)
+    stdin.emit('end')
+    assert.equal(lost, 2)
+  } finally {
+    fs.closeSync(pty.slave)
+    await relay.close()
+  }
 })

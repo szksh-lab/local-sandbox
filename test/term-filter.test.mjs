@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { TermFilter, escapeBytes, escapeConsole, escapeControls, escapeNewlines } from '../lib/term-filter.mjs'
+import { TermFilter, escapeBytes, escapeConsole, escapeControls, escapeNewlines, setConsoleSink } from '../lib/term-filter.mjs'
 
 const E = '\x1b'
 
@@ -720,6 +720,44 @@ test('escapeConsole passes each method one escaped string, formatted as util.for
   assert.ok(calls.slice(0, 6).every(({ self }) => self === con))
   // trace is not replaced.
   assert.deepEqual(calls[6], { m: 'trace', args: [`t${E}`], self: con })
+})
+
+test('setConsoleSink gets the escaped line and the fd of each method, and writes only on write()', () => {
+  const calls = []
+  const con = {}
+  for (const m of ['log', 'info', 'debug', 'warn', 'error']) {
+    con[m] = (...args) => calls.push({ m, args })
+  }
+  escapeConsole(con)
+  const got = []
+  try {
+    setConsoleSink((o) => {
+      got.push({ fd: o.fd, line: o.line })
+      if (o.fd === 2) o.write()
+    })
+    con.error(`[SandboxDebug] a${E}b`)
+    con.warn('%s:%d', 'h', 443)
+    con.log('l')
+    con.info('i')
+    con.debug(`d${E}`)
+  } finally {
+    setConsoleSink(undefined)
+  }
+  assert.deepEqual(got, [
+    { fd: 2, line: '[SandboxDebug] a\\x1Bb' },
+    { fd: 2, line: 'h:443' },
+    { fd: 1, line: 'l' },
+    { fd: 1, line: 'i' },
+    { fd: 1, line: 'd\\x1B' },
+  ])
+  // Only the lines the sink wrote reached the methods replaced.
+  assert.deepEqual(calls, [
+    { m: 'error', args: ['[SandboxDebug] a\\x1Bb'] },
+    { m: 'warn', args: ['h:443'] },
+  ])
+  // Without a sink the methods replaced get the lines again.
+  con.log('back')
+  assert.deepEqual(calls[2], { m: 'log', args: ['back'] })
 })
 
 test('escapeNewlines escapes LF only, and escapeControls keeps what it wrote', () => {

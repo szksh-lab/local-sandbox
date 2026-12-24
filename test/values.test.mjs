@@ -8,7 +8,9 @@ import { staticErrors } from '../lib/config.mjs'
 import {
   CommandValue,
   GPG_PROGRAM_REGEXP,
+  SIGNING_CONFIG_REGEXP,
   certificateBlocks,
+  configFileError,
   execFailure,
   filteredPath,
   gpgProgramFrom,
@@ -18,6 +20,8 @@ import {
   runCommand,
   runFile,
   signReply,
+  signingConfigFrom,
+  startConfigFiles,
   valueSpecErrors,
 } from '../lib/values.mjs'
 
@@ -216,6 +220,136 @@ test('gpgProgramFrom reads the keys git reads from git config', async () => {
   assert.equal(await programOf('[gpg]\n\tprogram\n[gpg]\n\tprogram = /a\n'), '')
   assert.equal(await programOf('[gpg]\n\tprogram =\n'), '')
   assert.equal(await programOf('[gpg]\n\tprogram = "/a\\nb"\n'), '/a\nb')
+})
+
+test('startConfigFiles lists the files git config reads first', () => {
+  const ctx = { home: '/h', cwd: '/s' }
+  assert.deepEqual(startConfigFiles({ ...ctx, env: {} }), ['/h/.config/git/config', '/h/.gitconfig'])
+  assert.deepEqual(startConfigFiles({ ...ctx, env: { XDG_CONFIG_HOME: '' } }), ['/h/.config/git/config', '/h/.gitconfig'])
+  assert.deepEqual(startConfigFiles({ ...ctx, env: { XDG_CONFIG_HOME: '/x' } }), ['/x/git/config', '/h/.gitconfig'])
+  assert.deepEqual(startConfigFiles({ ...ctx, env: { XDG_CONFIG_HOME: 'rel' } }), ['/s/rel/git/config', '/h/.gitconfig'])
+  // GIT_CONFIG_GLOBAL replaces both; git expands no "~" in it.
+  assert.deepEqual(startConfigFiles({ ...ctx, env: { GIT_CONFIG_GLOBAL: '/g', XDG_CONFIG_HOME: '/x' } }), ['/g'])
+  assert.deepEqual(startConfigFiles({ ...ctx, env: { GIT_CONFIG_GLOBAL: '~/g' } }), ['/s/~/g'])
+  assert.deepEqual(startConfigFiles({ ...ctx, env: { GIT_CONFIG_GLOBAL: '' } }), [])
+  // GIT_CONFIG_SYSTEM is checked whatever GIT_CONFIG_NOSYSTEM is.
+  assert.deepEqual(startConfigFiles({ ...ctx, env: { GIT_CONFIG_GLOBAL: '', GIT_CONFIG_SYSTEM: '/sys', GIT_CONFIG_NOSYSTEM: '0' } }), ['/sys'])
+  assert.deepEqual(startConfigFiles({ ...ctx, env: { GIT_CONFIG_GLOBAL: '', GIT_CONFIG_SYSTEM: '' } }), [])
+})
+
+test('signingConfigFrom decides the key and gpg, and refuses files the sandbox can write', () => {
+  const rec = (origin, key, value) => `global\0${origin}\0${key}${value === undefined ? '' : `\n${value}`}\0`
+  const checked = []
+  const bad = new Set()
+  const ctx = {
+    env: { GIT_CONFIG_GLOBAL: '/h/.gitconfig' },
+    home: '/h',
+    cwd: '/s',
+    check: (p) => {
+      checked.push(p)
+      return bad.has(p) ? 'bad' : undefined
+    },
+  }
+  const of = (stdout, code = 0) => signingConfigFrom({ code, stdout }, ctx)
+  const g = 'file:/h/.gitconfig'
+  assert.deepEqual(of(rec(g, 'user.signingkey', 'K')), { signingKey: 'K', gpgProgram: 'gpg' })
+  assert.deepEqual(of(rec(g, 'user.signingkey', 'A') + rec('file:/h/x', 'user.signingkey', ' B ') + rec(g, 'gpg.program', '/p')), { signingKey: 'B', gpgProgram: '/p' })
+  assert.deepEqual(of(rec(g, 'gpg.openpgp.program', '/o') + rec(g, 'user.signingkey', 'K')), { signingKey: 'K', gpgProgram: '/o' })
+  // No match (exit 1): the start files are still checked.
+  checked.length = 0
+  assert.deepEqual(of('', 1), { error: 'user.signingkey is not set outside the sandbox' })
+  assert.deepEqual(checked, ['/h/.gitconfig'])
+  // A key without a value anywhere, or an empty last value.
+  assert.equal(of(rec(g, 'user.signingkey') + rec(g, 'user.signingkey', 'K')).error, 'user.signingkey is not set outside the sandbox')
+  assert.equal(of(rec(g, 'user.signingkey', 'K') + rec(g, 'user.signingkey', ' ')).error, 'user.signingkey is not set outside the sandbox')
+  assert.equal(of(rec(g, 'user.signingkey', 'K') + rec(g, 'gpg.program', '')).error, 'gpg: gpg.program or gpg.openpgp.program in your git config is empty or has no value')
+  assert.equal(of(rec(g, 'user.signingkey', 'K') + rec(g, 'gpg.program')).error, 'gpg: gpg.program or gpg.openpgp.program in your git config is empty or has no value')
+  // Include targets, matched or not: "~/", absolute, relative to the file git opened (".." kept).
+  checked.length = 0
+  of(rec(g, 'include.path', '~/a') + rec(g, 'includeif.gitdir:~/w/.path', '/b') + rec('file:/h/d/link/c', 'include.path', '../e') + rec(g, 'user.signingkey', 'K'))
+  assert.deepEqual(checked, ['/h/.gitconfig', '/h/.gitconfig', '/h/a', '/h/.gitconfig', '/b', '/h/d/link/c', '/h/d/link/../e', '/h/.gitconfig'])
+  // A relative origin is relative to cwd, as is the include in it.
+  checked.length = 0
+  of(rec('file:rel/cfg', 'include.path', 'i'))
+  assert.deepEqual(checked, ['/h/.gitconfig', '/s/rel/cfg', '/s/rel/i'])
+  // An include from the command line is checked too.
+  checked.length = 0
+  of(`command\0command line:\0include.path\n/w/cmd\0`)
+  assert.deepEqual(checked, ['/h/.gitconfig', '/w/cmd'])
+  assert.equal(of(`command\0command line:\0include.path\nrel\0`).error, 'your git config includes rel from the command line')
+  // Includes local-sandbox does not resolve.
+  assert.equal(of(rec(g, 'include.path', '~user/x')).error, 'your git config includes ~user/x, which local-sandbox does not resolve')
+  assert.equal(of(rec(g, 'include.path', '%(prefix)/x')).error, 'your git config includes %(prefix)/x, which local-sandbox does not resolve')
+  assert.match(of(`global\0blob:abc\0user.signingkey\nK\0`).error, /comes from blob:abc/)
+  // Refusals, the first one in order: start files, then each record's file, then its include.
+  bad.add('/h/.gitconfig')
+  assert.equal(of(rec('file:/w/x', 'user.signingkey', 'K')).error, 'your git config reads /h/.gitconfig: bad')
+  bad.clear()
+  bad.add('/w/x')
+  assert.equal(of(rec('file:/w/x', 'user.signingkey', 'K')).error, 'your git config reads /w/x: bad')
+  assert.equal(of(rec(g, 'include.path', '/w/x') + rec(g, 'user.signingkey', 'K')).error, 'your git config reads /w/x: bad')
+  bad.clear()
+})
+
+test('configFileError refuses files the sandbox can write, link by link', () => {
+  const dir = tmp()
+  const w = path.join(dir, 'w')
+  fs.mkdirSync(w)
+  fs.mkdirSync(path.join(dir, 'safe/sub'), { recursive: true })
+  fs.writeFileSync(path.join(dir, 'safe/cfg'), '')
+  fs.writeFileSync(path.join(w, 'cfg'), '')
+  const roots = [w]
+  assert.equal(configFileError(path.join(dir, 'safe/cfg'), roots), undefined)
+  // Missing: fine unless its directory is writable.
+  assert.equal(configFileError(path.join(dir, 'safe/missing'), roots), undefined)
+  assert.match(configFileError(path.join(w, 'missing'), roots), /which the sandbox can write/)
+  assert.match(configFileError(path.join(w, 'cfg'), roots), /which the sandbox can write/)
+  // A link (also a dangling one) into a writable directory.
+  fs.symlinkSync(path.join(w, 'cfg'), path.join(dir, 'safe/l1'))
+  fs.symlinkSync(path.join(w, 'later'), path.join(dir, 'safe/l2'))
+  assert.match(configFileError(path.join(dir, 'safe/l1'), roots), /which the sandbox can write/)
+  assert.match(configFileError(path.join(dir, 'safe/l2'), roots), /which the sandbox can write/)
+  // ".." after a symlinked directory means what it means to the OS (path.join would fold it).
+  fs.symlinkSync(path.join(w, 'sub'), path.join(dir, 'safe/dl'))
+  fs.mkdirSync(path.join(w, 'sub'))
+  assert.match(configFileError(`${dir}/safe/dl/../cfg`, roots), /which the sandbox can write/)
+  assert.equal(configFileError('/dev/null', roots), undefined)
+  assert.match(configFileError(path.join(dir, 'safe/sub'), roots), /is not a file/)
+})
+
+test('signingConfigFrom reads git config as git does outside a repository', async () => {
+  const dir = tmp()
+  const home = path.join(dir, 'home')
+  const w = path.join(dir, 'w')
+  const state = path.join(dir, 'state')
+  fs.mkdirSync(path.join(home, '.config/git'), { recursive: true })
+  fs.mkdirSync(w)
+  fs.mkdirSync(state)
+  const env = { PATH: process.env.PATH, HOME: home, GIT_CONFIG_NOSYSTEM: '1', GIT_CEILING_DIRECTORIES: dir }
+  const read = () =>
+    new Promise((resolve) => {
+      execFile(
+        '/usr/bin/git',
+        ['config', '-z', '--show-origin', '--show-scope', '--get-regexp', SIGNING_CONFIG_REGEXP],
+        { encoding: 'utf8', cwd: state, env },
+        (err, stdout) => {
+          const code = err ? err.code : 0
+          resolve(code === 0 || code === 1 ? signingConfigFrom({ code, stdout }, { env, home, cwd: state, check: (p) => configFileError(p, [w]) }) : { git: code })
+        },
+      )
+    })
+  // XDG with ~/.gitconfig, and a nested include.
+  fs.writeFileSync(path.join(home, '.config/git/config'), '[user]\n\tsigningkey = XDG\n')
+  fs.writeFileSync(path.join(home, '.gitconfig'), '[user]\n\tname = x\n[include]\n\tpath = inc\n[include]\n\tpath = ~/.gitconfig.local\n')
+  fs.writeFileSync(path.join(home, 'inc'), '[gpg]\n\tprogram = /opt/gpg\n')
+  assert.deepEqual(await read(), { signingKey: 'XDG', gpgProgram: '/opt/gpg' })
+  // An include in a place the sandbox can write, whatever it holds.
+  fs.writeFileSync(path.join(w, 'aliases'), '[alias]\n\tst = status\n')
+  fs.appendFileSync(path.join(home, 'inc'), `[include]\n\tpath = ${w}/aliases\n`)
+  assert.match((await read()).error, /reads .*\/w\/aliases: .* which the sandbox can write/)
+  // An unmatched includeIf is checked too.
+  fs.writeFileSync(path.join(home, 'inc'), `[includeIf "gitdir:~/nowhere/"]\n\tpath = ${w}/aliases\n`)
+  assert.match((await read()).error, /which the sandbox can write/)
 })
 
 test('signReply adds the reason after what gpg printed, on a line of its own', () => {

@@ -22,19 +22,20 @@ const BEFORE = {
 
 // A child that holds a "lock" (a file) over synchronous code, removes it, and
 // stops by a signal received meanwhile. self: the child sends sig to itself in
-// the section; otherwise it prints ready there and the parent sends it.
+// the section; otherwise it prints ready there and stays in the section until
+// the parent has sent it and created the file sent.
 function childScript(before, self, sig) {
   return `
 import fs from 'node:fs'
 import { execFile } from 'node:child_process'
 import { deferSignals, exitBySignal } from ${JSON.stringify(moduleUrl)}
-const [lock] = process.argv.slice(1)
+const [lock, sent] = process.argv.slice(1)
 ${before}
 fs.writeFileSync(lock, '')
 const release = deferSignals(${JSON.stringify(SIGNALS)})
 ${self ? `process.kill(process.pid, ${JSON.stringify(sig)})` : "fs.writeSync(1, 'ready\\n')"}
-const end = Date.now() + ${self ? 50 : 500}
-while (Date.now() < end) {}
+const end = Date.now() + ${self ? 50 : 10_000}
+while (Date.now() < end && ${self ? 'true' : '!fs.existsSync(sent)'}) {}
 fs.rmSync(lock)
 const got = await release()
 if (got) exitBySignal(got)
@@ -44,7 +45,7 @@ fs.writeSync(1, 'went on\\n')
 
 function runChild(script, lock, onReady) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', script, lock], { stdio: ['ignore', 'pipe', 'inherit'] })
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, lock, `${lock}.sent`], { stdio: ['ignore', 'pipe', 'inherit'] })
     let out = ''
     child.stdout.on('data', (d) => {
       out += d
@@ -74,7 +75,10 @@ for (const sig of SIGNALS) {
   for (const name of ['top-level', 'child process']) {
     test(`${sig} from outside in the section stops it after the section (${name})`, async () => {
       const lock = path.join(tmpdir(), 'lock')
-      const r = await runChild(childScript(BEFORE[name], false, sig), lock, (child) => child.kill(sig))
+      const r = await runChild(childScript(BEFORE[name], false, sig), lock, (child) => {
+        child.kill(sig)
+        fs.writeFileSync(`${lock}.sent`, '')
+      })
       assert.equal(r.signal, sig)
       assert.equal(r.out, 'ready\n')
       assert.equal(fs.existsSync(lock), false)

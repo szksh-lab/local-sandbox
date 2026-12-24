@@ -366,7 +366,7 @@ Arrays in your file are appended to the defaults (you cannot remove a default en
 |-----|-------|---------|
 | `github` | replaced | `orgs`: organizations you can push to and whose tokens are used (the first is the default; narrow with `SBX_ORGS`). `token`: the value command printing the token of `{org}`. Without organizations, GitHub is read without a token and nothing is written (see "Credentials") |
 | `inject` | appended | Headers to add to requests to other APIs (see "Credentials") |
-| `caCerts` | appended | CA certificates to trust: `{"path": "..."}` or `{"command": [...]}` printing PEM. Used by the proxy and in the sandbox. Elements that fail are skipped. A `path` whose way goes through a place the sandbox can write (as for `command` of values) stops the launcher |
+| `caCerts` | appended | CA certificates to trust: `{"path": "..."}` or `{"command": [...]}` printing PEM. Used by the proxy and in the sandbox. Elements that fail are skipped, and so are duplicates and certificates among the standard roots. A `path` whose way goes through a place the sandbox can write (as for `command` of values) stops the launcher |
 | `claudePath` | replaced | The `claude` to run in the sandbox (default: `claude` in PATH). The way to it must not go through a place the sandbox can write, as for `command` of values |
 | `allowedDomains` | appended | Destinations allowed to connect to (non-empty strings) |
 | `writeAllow` | appended | (host, path) pairs where methods other than GET and HEAD are allowed, besides GitHub and `inject`. With `keepAuthorization`, the sandbox's `Authorization` is kept (for HTTP MCP servers authenticated with OAuth) |

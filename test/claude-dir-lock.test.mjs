@@ -2,9 +2,11 @@
 // record, with a real lock directory. withLock, withLockRetryOnChange and
 // describeLock themselves are tested in lock.test.mjs and lock-owner.test.mjs.
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { test } from 'node:test'
+import { pathToFileURL } from 'node:url'
 import { withClaudeDirLock } from '../lib/claude-dir-lock.mjs'
 import { LockTimeoutError } from '../lib/lock.mjs'
 import { OWNER_FILE, lockTimeoutMessage, parseOwner } from '../lib/lock-owner.mjs'
@@ -13,6 +15,7 @@ import { makeTmpdir } from './tmpdir.mjs'
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT']
 // Within the range parseOwner accepts, and no process has it.
 const NO_SUCH_PID = 2147483647
+const moduleUrl = pathToFileURL(path.join(import.meta.dirname, '../lib/claude-dir-lock.mjs')).href
 
 // The lock in a new directory, and the options recording what is written to
 // the log and stderr. describeError is replaced, to see that the log gets
@@ -132,3 +135,94 @@ test('throws the error of removing the lock without reporting it when only that 
   assert.deepEqual(stderr, [])
   assert.deepEqual(fs.readdirSync(lock), ['f'])
 })
+
+// ---------- with a signal: withClaudeDirLock in a child process ----------
+
+// A signal stops the process, so these run withClaudeDirLock in a child, with
+// the options o (JSON):
+//   signal: fn sends it to itself
+//   leaveFile: fn puts a file in the lock, so that removing it fails
+//   fail: fn throws
+// The child prints each call of log and writeStderr to stdout as a JSON line,
+// synchronously, so that the lines are written before the signal stops it.
+// describeError tells the code of the error rather than its message, which
+// has the path of the lock.
+const CHILD = `
+import fs from 'node:fs'
+import path from 'node:path'
+import { withClaudeDirLock } from ${JSON.stringify(moduleUrl)}
+const [lock, json] = process.argv.slice(1)
+const o = JSON.parse(json)
+const out = (...a) => fs.writeSync(1, JSON.stringify(a) + '\\n')
+try {
+  const got = await withClaudeDirLock(lock, () => {
+    if (o.leaveFile) fs.writeFileSync(path.join(lock, 'f'), '')
+    process.kill(process.pid, o.signal)
+    if (o.fail) throw new Error('work failed')
+    return 'value'
+  }, {
+    ownStart: 'Thu Dec 24 00:00:00 2026',
+    signals: ${JSON.stringify(SIGNALS)},
+    log: (...args) => out('log', ...args),
+    writeStderr: (s) => out('stderr', s),
+    describeError: (e) => \`described(\${e?.code ?? e?.message})\`,
+    timeoutMs: -1,
+  })
+  out('returned', got)
+} catch (e) {
+  out('threw', e?.code ?? e?.message)
+}
+`
+
+function runChild(lock, o) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', CHILD, lock, JSON.stringify(o)], { stdio: ['ignore', 'pipe', 'inherit'] })
+    let out = ''
+    child.stdout.on('data', (d) => {
+      out += d
+    })
+    child.on('error', reject)
+    child.on('exit', (code, signal) => resolve({ code, signal, lines: out.split('\n').filter((l) => l !== '').map((l) => JSON.parse(l)) }))
+  })
+}
+
+// Not SIGQUIT: Bun dumps a core for it (see wc_test.yaml).
+const received = (sig) => ['log', 'received', sig, 'while holding the lock; stopping after removing it']
+const SIGNAL_CASES = [
+  { name: 'fn and removing the lock succeed', o: { signal: 'SIGTERM' }, lines: [received('SIGTERM')], left: undefined },
+  {
+    name: 'fn fails',
+    o: { signal: 'SIGINT', fail: true },
+    lines: [received('SIGINT'), ['log', 'error in the lock:', 'described(work failed)']],
+    left: undefined,
+  },
+  {
+    name: 'removing the lock fails',
+    o: { signal: 'SIGINT', leaveFile: true },
+    lines: [received('SIGINT'), ['log', 'error in the lock:', 'described(ENOTEMPTY)']],
+    left: ['f'],
+  },
+  {
+    name: 'fn and removing the lock fail',
+    o: { signal: 'SIGINT', leaveFile: true, fail: true },
+    lines: [received('SIGINT'), ['log', 'error in the lock:', 'described(work failed)'], ['log', 'cannot remove the lock:', 'described(ENOTEMPTY)']],
+    left: ['f'],
+  },
+]
+
+// Nothing goes to stderr with a signal, even when removing the lock fails:
+// unlike without a signal (see the test of both errors above).
+for (const c of SIGNAL_CASES) {
+  test(`a signal in the lock is logged with the errors, and stops it (${c.name})`, async () => {
+    const lock = path.join(makeTmpdir('claude-dir-lock-test-'), 'claude-dir.lock')
+    const r = await runChild(lock, c.o)
+    assert.deepEqual(r.lines, c.lines)
+    assert.equal(r.signal, c.o.signal)
+    if (c.left === undefined) {
+      assert.equal(fs.existsSync(lock), false)
+    } else {
+      // The owner record is removed before the lock.
+      assert.deepEqual(fs.readdirSync(lock), c.left)
+    }
+  })
+}

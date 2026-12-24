@@ -52,6 +52,37 @@ test('a user config in a place the sandbox writes fails', () => {
   assert.throws(() => loadConfig({ srcDir, home, env: { XDG_CONFIG_HOME: xdg } }), /sandbox can write/)
 })
 
+test('a user config through a symlink in a place the sandbox writes fails, even if it is missing', () => {
+  const home = tmpHome()
+  const share = path.join(home, '.local/share/local-sandbox')
+  fs.mkdirSync(path.join(home, 'safe/local-sandbox'), { recursive: true })
+  fs.writeFileSync(path.join(home, 'safe/local-sandbox/config.json'), '{}')
+  fs.mkdirSync(share, { recursive: true })
+  fs.symlinkSync(path.join(home, 'safe'), path.join(share, 'xdg'))
+  const xdg = path.join(share, 'xdg')
+  assert.throws(() => loadConfig({ srcDir, home, env: { XDG_CONFIG_HOME: xdg } }), (e) => e.message.includes(`${xdg}/local-sandbox/config.json goes through ${share}, which the sandbox can write`))
+  // Missing: the sandbox could have removed it after it was read.
+  fs.rmSync(path.join(home, 'safe/local-sandbox/config.json'))
+  assert.throws(() => loadConfig({ srcDir, home, env: { XDG_CONFIG_HOME: xdg } }), /goes through .*, which the sandbox can write/)
+  assert.throws(() => loadConfig({ srcDir, home, env: { XDG_CONFIG_HOME: path.join(share, 'none') } }), /goes through .*, which the sandbox can write/)
+})
+
+test('caCerts and claudePath through a symlink in a place the sandbox writes fail', () => {
+  const home = tmpHome()
+  const share = path.join(home, '.local/share/local-sandbox')
+  fs.mkdirSync(path.join(home, 'safe'), { recursive: true })
+  fs.writeFileSync(path.join(home, 'safe/ca.pem'), '')
+  fs.writeFileSync(path.join(home, 'safe/claude'), '')
+  fs.mkdirSync(share, { recursive: true })
+  fs.symlinkSync(path.join(home, 'safe'), path.join(share, 'a'))
+  writeUser(home, { caCerts: [{ path: '~/.local/share/local-sandbox/a/ca.pem' }], claudePath: '~/.local/share/local-sandbox/a/claude' })
+  assert.throws(() => loadConfig({ srcDir, home, env: {} }), (e) =>
+    e.message.includes(`caCerts[0]: ${share}/a/ca.pem goes through ${share}, which the sandbox can write`) &&
+    e.message.includes(`claudePath: ${share}/a/claude goes through ${share}, which the sandbox can write`))
+  writeUser(home, { caCerts: [{ path: '~/safe/ca.pem' }], claudePath: '~/safe/claude' })
+  assert.doesNotThrow(() => loadConfig({ srcDir, home, env: {} }))
+})
+
 test('extraWrite patterns are restricted', () => {
   const bad = ['**/*.md', '.github/*.md', 'a/../b.md', '/abs.md', 'a?.md', 'a//b.md', '']
   for (const f of bad) {

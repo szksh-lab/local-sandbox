@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { extraWriteRules, loadConfig, mergeConfig, resolveExtraWrite, scanExtraWrite, staticErrors, targetsOverlap, userConfigPath, writableRoots } from '../lib/config.mjs'
+import { extraWriteRules, loadConfig, mergeConfig, placesOf, resolveExtraWrite, scanExtraWrite, staticErrors, targetsOverlap, userConfigPath, writableRoots } from '../lib/config.mjs'
 import { ReplacedError } from '../lib/replace.mjs'
 
 const srcDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -73,6 +73,127 @@ test('extraWrite dirs in the sandbox places, under a dot segment, or in a git di
   fs.writeFileSync(path.join(gitDir, 'HEAD'), 'ref: refs/heads/main\n')
   writeUser(home, { extraWrite: [{ dir: '~/repo.git/info', files: ['*.md'] }] })
   assert.throws(() => loadConfig({ srcDir, home, env: {} }), /git dir/)
+})
+
+// A = ~/notes with *.md, and B as given. Returns the error message of
+// loadConfig, or undefined when it loads.
+function overlapLoad(home, b, a = { dir: '~/notes', files: ['*.md'] }) {
+  fs.mkdirSync(path.join(home, 'notes'), { recursive: true })
+  writeUser(home, { extraWrite: [a, b] })
+  try {
+    loadConfig({ srcDir, home, env: {} })
+    return undefined
+  } catch (e) {
+    return e.message
+  }
+}
+
+test('extraWrite dirs going through a place another entry lets the sandbox write fail', () => {
+  const cases = [
+    ['~/notes/x.md', () => {}],
+    ['~/notes/x.md', (home) => fs.mkdirSync(path.join(home, 'notes/x.md'))],
+    ['~/notes/x.md', (home) => fs.mkdirSync(path.join(home, 'outside')) || fs.symlinkSync(path.join(home, 'outside'), path.join(home, 'notes/x.md'))],
+    ['~/notes/x.md/sub', () => {}],
+    ['~/notes/X.MD', () => {}],
+  ]
+  for (const [dir, setup] of cases) {
+    const home = tmpHome()
+    fs.mkdirSync(path.join(home, 'notes'))
+    setup(home)
+    const msg = overlapLoad(home, { dir, files: ['*'] })
+    assert.match(msg ?? '', /goes through .*notes\/x\.md, which the sandbox can write \(extraWrite dir ~\/notes, files \*\.md\)/i, dir)
+  }
+})
+
+test('extraWrite dirs reached through an outside symlink into another entry fail', () => {
+  for (const setup of [
+    () => {},
+    (home) => fs.mkdirSync(path.join(home, 'notes/x.md')),
+    (home) => fs.symlinkSync('x.md', path.join(home, 'notes/x.md')),
+  ]) {
+    const home = tmpHome()
+    fs.mkdirSync(path.join(home, 'notes'))
+    setup(home)
+    fs.symlinkSync(path.join(home, 'notes/x.md'), path.join(home, 'link'))
+    assert.match(overlapLoad(home, { dir: '~/link', files: ['*'] }) ?? '', new RegExp(`dir ~/link goes through ${home}/notes/x.md,`))
+  }
+  // A relative target with ./ and an empty segment.
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'notes'))
+  fs.symlinkSync('./notes//x.md', path.join(home, 'link'))
+  assert.match(overlapLoad(home, { dir: '~/link', files: ['*'] }) ?? '', new RegExp(`goes through ${home}/notes/x.md,`))
+})
+
+test('.. after a missing step or a dangling symlink is one step up', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'notes'))
+  assert.match(overlapLoad(home, { dir: `${home}/notes/missing/../x.md/sub`, files: ['*'] }) ?? '', /goes through .*notes\/x\.md,/)
+  const home2 = tmpHome()
+  fs.mkdirSync(path.join(home2, 'notes'))
+  fs.symlinkSync(path.join(home2, 'notes/none'), path.join(home2, 'd'))
+  assert.match(overlapLoad(home2, { dir: `${home2}/d/../x.md`, files: ['*'] }) ?? '', /goes through .*notes\/x\.md,/)
+})
+
+test('extraWrite dirs that do not overlap load', () => {
+  const home = tmpHome()
+  assert.equal(overlapLoad(home, { dir: '~/notes/tasks', files: ['*.md'] }), undefined)
+  assert.equal(overlapLoad(home, { dir: '~/notes', files: ['*/*.md'] }), undefined)
+  const home2 = tmpHome()
+  assert.equal(overlapLoad(home2, { dir: '~/notes/tasks', files: ['*'] }, { dir: '~/notes', files: ['*/*.md'] }), undefined)
+  assert.match(overlapLoad(home2, { dir: '~/notes/tasks/a.md', files: ['*'] }, { dir: '~/notes', files: ['*/*.md'] }) ?? '', /files \*\/\*\.md/)
+})
+
+test('extraWrite dirs going through the sandbox directories fail', () => {
+  const home = tmpHome()
+  const share = path.join(home, '.local/share/local-sandbox')
+  fs.mkdirSync(share, { recursive: true })
+  fs.mkdirSync(path.join(home, 'outside'))
+  fs.symlinkSync(path.join(home, 'outside'), path.join(share, 'link'))
+  writeUser(home, { extraWrite: [{ dir: '~/.local/share/local-sandbox/link', files: ['*'] }] })
+  assert.throws(() => loadConfig({ srcDir, home, env: {} }), (e) => e.message.includes(`goes through ${share}, which the sandbox can write (the sandbox's directories)`) && !e.message.includes('is in the sandbox'))
+  // ~/.claude/debug, reached through an outside symlink.
+  const home2 = tmpHome()
+  fs.mkdirSync(path.join(home2, '.claude/debug'), { recursive: true })
+  fs.symlinkSync(path.join(home2, '.claude/debug/x'), path.join(home2, 'link'))
+  writeUser(home2, { extraWrite: [{ dir: '~/link', files: ['*'] }] })
+  assert.throws(() => loadConfig({ srcDir, home: home2, env: {} }), /goes through .*\.claude\/debug, which the sandbox can write \(the sandbox's directories\)/)
+  // A real path in the sandbox directories gets only the old message.
+  const home3 = tmpHome()
+  writeUser(home3, { extraWrite: [{ dir: '~/.local/share/local-sandbox/x', files: ['*'] }] })
+  assert.throws(() => loadConfig({ srcDir, home: home3, env: {} }), (e) => e.message.includes('is in the sandbox') && !e.message.includes('goes through'))
+})
+
+test('extraWrite dirs with too many symlinks fail', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'end'))
+  let prev = path.join(home, 'end')
+  for (let i = 0; i < 41; i++) {
+    const l = path.join(home, `l${i}`)
+    fs.symlinkSync(prev, l)
+    prev = l
+  }
+  writeUser(home, { extraWrite: [{ dir: prev, files: ['*'] }] })
+  assert.throws(() => loadConfig({ srcDir, home, env: {} }), /follows too many symlinks/)
+  // A loop is followed until the limit too.
+  const home2 = tmpHome()
+  fs.symlinkSync('b', path.join(home2, 'a'))
+  fs.symlinkSync('a', path.join(home2, 'b'))
+  writeUser(home2, { extraWrite: [{ dir: '~/a/sub', files: ['*'] }] })
+  assert.throws(() => loadConfig({ srcDir, home: home2, env: {} }), /follows too many symlinks/)
+})
+
+test('the real dir of an extraWrite entry is one of its places', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'real/tasks'), { recursive: true })
+  fs.symlinkSync(path.join(home, 'real'), path.join(home, 'link'))
+  fs.symlinkSync('/nonexistent/q', path.join(home, 'dangling'))
+  fs.symlinkSync('self', path.join(home, 'self'))
+  fs.symlinkSync('real/../real/tasks', path.join(home, 'dots'))
+  for (const dir of ['~/link/tasks', '~/link/tasks/missing/x', '~/dangling/sub', '~/self/sub', '~/dots', `${home}/link/../real/tasks`]) {
+    const config = resolveExtraWrite({ extraWrite: [{ dir, files: ['*'] }] }, home)
+    const { places } = placesOf(dir.startsWith('~/') ? path.join(home, dir.slice(2)) : dir)
+    assert.ok(places.includes(config.extraWrite[0].realDir), `${dir}: ${config.extraWrite[0].realDir} not in ${places.join(' ')}`)
+  }
 })
 
 test('extraWrite dirs are resolved to their real paths', () => {

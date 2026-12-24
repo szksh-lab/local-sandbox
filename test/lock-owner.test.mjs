@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { test } from 'node:test'
-import { describeLock, lockTimeoutMessage, ownerRecord, ownerState, parseOwner, processStart } from '../lib/lock-owner.mjs'
+import { describeLock, lockErrorsOnSignal, lockTimeoutMessage, ownerRecord, ownerState, parseOwner, processStart } from '../lib/lock-owner.mjs'
 
 const errno = (code) => Object.assign(new Error(code), { code })
 const exitError = (code, extra = {}) => Object.assign(new Error(`exit ${code}`), { code, ...extra })
@@ -146,4 +146,26 @@ test('describeLock: tells whether the lock changed, and then says nothing about 
   assert.deepEqual(await run([1, 2], [undefined, undefined]), changed)
   // Taken just before, and its record written while it was judged.
   assert.deepEqual(await run([1, 1], [undefined, rec]), changed)
+})
+
+test('lockErrorsOnSignal: the lines to log for each outcome of the work and of removing the lock', () => {
+  const work = new Error('work failed')
+  const rm = new Error('cannot remove')
+  const lines = (outcome) => {
+    const got = lockErrorsOnSignal(outcome)
+    // The same error objects, not only equal ones.
+    return got.map(([heading, error]) => [heading, error === work ? 'work' : error === rm ? 'rm' : error])
+  }
+  // Both succeeded.
+  assert.deepEqual(lines({ error: undefined, rmError: undefined, failed: false }), [])
+  // Only the work failed.
+  assert.deepEqual(lines({ error: work, rmError: undefined, failed: true }), [['error in the lock:', 'work']])
+  // The work threw undefined, and the lock was removed.
+  assert.deepEqual(lines({ error: undefined, rmError: undefined, failed: true }), [])
+  // Only removing the lock failed.
+  assert.deepEqual(lines({ error: undefined, rmError: rm, failed: false }), [['error in the lock:', 'rm']])
+  // Both failed: the work's first.
+  assert.deepEqual(lines({ error: work, rmError: rm, failed: true }), [['error in the lock:', 'work'], ['cannot remove the lock:', 'rm']])
+  // The work threw undefined, and removing the lock failed.
+  assert.deepEqual(lines({ error: undefined, rmError: rm, failed: true }), [['cannot remove the lock:', 'rm']])
 })

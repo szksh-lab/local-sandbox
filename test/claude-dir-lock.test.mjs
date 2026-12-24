@@ -182,7 +182,8 @@ function runChild(lock, o) {
       out += d
     })
     child.on('error', reject)
-    child.on('exit', (code, signal) => resolve({ code, signal, lines: out.split('\n').filter((l) => l !== '').map((l) => JSON.parse(l)) }))
+    // close, not exit: exit may come before stdout is read to the end.
+    child.on('close', (code, signal) => resolve({ code, signal, lines: out.split('\n').filter((l) => l !== '').map((l) => JSON.parse(l)) }))
   })
 }
 

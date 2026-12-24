@@ -496,8 +496,8 @@ test('an output pty with a filter ends a link left open while the command runs, 
   assert.equal(stdout.text(), '\x1b]8;;https://example.com/\x1b\\link\x1b]8;;\x1b\\')
 })
 
-const ALL_BACK = '\x1b[0m\x1b[?25h\x1b(B\x1b[?7h'
-const ALL_STATES = ['sgr', 'cursor', 'charset', 'autowrap']
+const ALL_BACK = '\x1b]8;;\x1b\\\x1b[0m\x1b[?25h\x1b(B\x1b[?7h'
+const ALL_STATES = ['link', 'sgr', 'cursor', 'charset', 'autowrap']
 
 test('an output pty with a filter sets back the states the command left changed when it is closed', { skip: process.platform !== 'darwin' }, async () => {
   const filter = new TermFilter()

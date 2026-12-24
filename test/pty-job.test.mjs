@@ -777,7 +777,16 @@ test('the command ended while checking: the launcher does not stop', async () =>
 })
 
 test('with the check of late answers, the command is checked after it, right before the launcher stops', async () => {
-  const { relay, kills, checks, stops, send, events, closed } = setup({ late: true, isStopped: async () => false })
+  let t
+  t = setup({
+    late: true,
+    isStopped: async () => {
+      // Still raw, dropping the keys, while the command is checked.
+      assert.ok(!t.relay.calls.includes('suspend'))
+      return false
+    },
+  })
+  const { relay, kills, checks, stops, send, events, closed } = t
   send('pid 628')
   send(`stop ${SIGTSTP}`)
   await sleep(30)
@@ -788,10 +797,32 @@ test('with the check of late answers, the command is checked after it, right bef
   assert.deepEqual(checks, [628])
   assert.equal(stops(), 0)
   // The input and the output held for the check are back, and the group continues.
-  assert.deepEqual(relay.calls.slice(4), ['suspend', 'resume', 'release'])
+  assert.deepEqual(relay.calls.slice(4), ['resume', 'release'])
   assert.deepEqual(kills, [[-628, 'SIGCONT']])
   events.end()
   await closed
+})
+
+test('with the check of late answers, the terminal leaves raw mode after the command is checked', async () => {
+  let t
+  let rawAtCheck
+  t = setup({
+    late: true,
+    isStopped: async () => {
+      rawAtCheck = !t.relay.calls.includes('suspend')
+      return true
+    },
+  })
+  t.send('pid 629')
+  t.send(`stop ${SIGTSTP}`)
+  await sleep(30)
+  t.relay.answer()
+  await sleep(30)
+  assert.equal(rawAtCheck, true)
+  assert.equal(t.stops(), 1)
+  assert.deepEqual(t.relay.calls.slice(4), ['suspend', 'resume', 'release'])
+  t.events.end()
+  await t.closed
 })
 
 test('a Ctrl-C while checking is dropped, and the launcher stops', async () => {

@@ -229,10 +229,11 @@ test('extraWrite dirs going through the data volume fail', { skip: !dataVolumeNa
   const home = tmpHome()
   const msg = overlapLoad(home, { dir: '~/notes/x.md', files: ['*'] }, { dir: `${dataVolumeName(home)}/notes`, files: ['*.md'] }) ?? ''
   assert.match(msg, new RegExp(`dir ${dataVolumeName(home)}/notes goes through /System/Volumes/Data,`))
-  // The sandbox's directories written with the data volume.
+  // The sandbox's directories written with the data volume. With the realpath
+  // of Bun they are refused by their usual name.
   const home2 = tmpHome()
   writeUser(home2, { extraWrite: [{ dir: '/System/Volumes/Data/private/tmp/claude/x', files: ['*'] }] })
-  assert.throws(() => loadConfig({ srcDir, home: home2, env: {} }), DATA_VOLUME_MESSAGE)
+  assert.throws(() => loadConfig({ srcDir, home: home2, env: {} }), (e) => DATA_VOLUME_MESSAGE.test(e.message) || /is in the sandbox's or the launcher's directories/.test(e.message))
 })
 
 test('a place the sandbox can write before the data volume is reported first', { skip: !dataVolumeName(tmpHome()) && 'no /System/Volumes/Data' }, () => {

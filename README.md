@@ -458,7 +458,7 @@ For HTTP MCP servers authenticated with OAuth, list them in `mcpOAuth`. The laun
 ```
 
 - Authentication: when a request comes to a server with no usable token, the launcher opens the authorization URL in your default browser (also printed to the terminal and the log). It finds the authorization server from the server's Protected Resource Metadata, registers itself as a client (dynamic client registration; servers without it are not supported), and uses PKCE. The redirect is received on `127.0.0.1` outside the sandbox
-- The launcher's own requests for this follow `HTTPS_PROXY` and `NO_PROXY` of the environment, as the connections from the sandbox do
+- The launcher's own requests for this follow `HTTPS_PROXY` of the environment. The HTTPS requests from the sandbox, including the ones to the MCP servers, do not: srt connects to their hosts directly
 - The first `sclaude` opens one browser tab per server without a token. Claude Code usually gives up connecting first and shows the server as failed: finish the authentication in the browser, then reconnect with `/mcp`
 - Only one authentication per server runs at a time across every `sclaude`. After a failure, the server is not authenticated again for 30 seconds (requests get 503 meanwhile)
 - Tokens are refreshed with the refresh token before they expire, in the background. If the server refuses the token (it was revoked), Claude Code in the sandbox may start its own OAuth (which fails) and mark the server as needing authentication: start `sclaude` again

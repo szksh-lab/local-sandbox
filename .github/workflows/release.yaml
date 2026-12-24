@@ -78,8 +78,15 @@ jobs:
         with:
           name: dist
           path: dist
+      # Fails if the tag exists. `gh release create` alone would use a tag pushed
+      # after the validate job, which may be of another commit.
+      - name: Create the tag
+        run: gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$VERSION" -f sha="$GITHUB_SHA"
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
       - name: Create a prerelease
-        run: gh release create -R "$GITHUB_REPOSITORY" "$VERSION" --target "$GITHUB_SHA" --generate-notes -p dist/*
+        run: gh release create -R "$GITHUB_REPOSITORY" "$VERSION" --verify-tag --generate-notes -p dist/*
         env:
           VERSION: ${{ inputs.version }}
           GH_TOKEN: ${{ github.token }}

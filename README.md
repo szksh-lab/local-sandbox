@@ -290,7 +290,7 @@ If the `dir` of an `extraWrite` entry contains the install directory, change one
 
 ### Test (maintainers)
 
-The CI of pull requests runs on Linux, because GitHub's macOS runners are often not available. It runs only the unit tests that need no macOS: it does not build the archive or start a sandbox, and it does not check that you did. Run everything on a Mac with Apple silicon before you merge a pull request, except one that changes only documents. Merge the latest `main` into its branch first:
+The CI of pull requests runs on Linux, because GitHub's macOS runners are often not available. It lints, and runs only the unit tests that need no macOS: it does not build the archive or start a sandbox, and it does not check that you did. Run everything on a Mac with Apple silicon before you merge a pull request, except one that changes only documents. Merge the latest `main` into its branch first:
 
 ```sh
 bun install --frozen-lockfile --ignore-scripts

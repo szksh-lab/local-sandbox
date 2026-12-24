@@ -221,16 +221,23 @@ test('withLockRetryOnChange: takes the lock once more when it changed and was re
 test('withLockRetryOnChange: the try once more does not wait, even with a long timeoutMs', async () => {
   const lock = path.join(tmpdir(), 'lock')
   fs.mkdirSync(lock)
-  const { calls, opts, hooks, fn } = retrySetup([
-    { message: 'changed', changed: true },
-    { message: 'busy', changed: false },
-  ])
-  // The first try waits timeoutMs (300ms). The second must not wait it again.
+  const judgedAt = []
+  const { calls, opts, hooks, fn } = retrySetup(
+    [
+      { message: 'changed', changed: true },
+      { message: 'busy', changed: false },
+    ],
+    { onJudge: () => judgedAt.push(Date.now()) },
+  )
+  // The first try waits timeoutMs (300ms) before the first judgement. The
+  // second must not wait at all: the two judgements are less than one step
+  // of the wait (RETRY_MS of lib/lock.mjs, 100ms) apart. Not the whole time,
+  // which a slow runner stretches however the second try behaves.
   const start = Date.now()
   await assert.rejects(withLockRetryOnChange(lock, fn, { ...opts, timeoutMs: 300 }, hooks), (e) => e instanceof LockTimeoutError && e.message === 'busy')
-  const took = Date.now() - start
-  assert.ok(took >= 300 && took < 550, `took ${took}ms`)
   assert.deepEqual(calls, ['judge', 'judge'])
+  assert.ok(judgedAt[0] - start >= 300, `judged first after ${judgedAt[0] - start}ms`)
+  assert.ok(judgedAt[1] - judgedAt[0] < 100, `judged again after ${judgedAt[1] - judgedAt[0]}ms`)
 })
 
 test('withLockRetryOnChange: tries once more only, and gives up with the second message even if the lock changed again', async () => {

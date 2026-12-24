@@ -415,7 +415,8 @@ The launcher never refreshes the claude.ai token; it reads the keychain again wh
 | path | contents | from the sandbox |
 |------|----------|------------------|
 | `~/.local/state/local-sandbox/installed/`, `current` | approved launchers | readable, not writable |
-| `~/.local/state/local-sandbox/` (zdotdir, gh, npmrc, corp-ca.pem (`caCerts`), the signing socket) | settings the launcher writes | readable, not writable |
+| `~/.local/state/local-sandbox/` (gh, npmrc, corp-ca.pem (`caCerts`), the signing socket) | settings the launcher writes | readable, not writable |
+| `~/.local/state/local-sandbox/zdotdir/<pid>-<random>/` | the zsh startup files of one sandbox (`ZDOTDIR`), removed when its launcher exits | readable, not writable |
 | `~/.local/state/local-sandbox/marker/` | the empty marker files of `sbx-ps` | readable, not writable (except `local-sandbox` and the copy's own file, which cannot be read) |
 | `~/.local/state/local-sandbox/log/` | the launcher's log | not readable |
 | `~/.local/state/local-sandbox/mcp-oauth/` | the tokens of `mcpOAuth` and the clients the launcher registered | not readable |
@@ -425,6 +426,9 @@ The launcher never refreshes the claude.ai token; it reads the keychain again wh
 | `~/.local/share/local-sandbox/aqua-policies/` | aqua's `policy allow` records (if aqua is used) | writable only under the path of the sandbox's repos |
 | `~/.local/share/local-sandbox/repos/github.com/` | the sandbox's repos (`SBX_REPOS`) | writable |
 | `~/repos/src/github.com/` and so on | the outside repos | readable, not writable (except `extraWrite`) |
+
+- Each launcher writes the zsh startup files of its sandbox in a directory of its own, so that a zsh started in a sandbox uses the values (the signing socket, the organizations, PATH) of the launcher that started it, not those of the last one started. The directories of launchers that were killed are removed at the next start
+- `~/.local/state/local-sandbox/zdotdir/.zshenv` and `.zshrc` were shared by all the sandboxes of older versions. They are no longer written. Remove them once no process of an older version is left (see "Checking for processes of old versions")
 
 ## MCP servers
 

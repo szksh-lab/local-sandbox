@@ -194,6 +194,57 @@ test('extraWrite dirs going through the sandbox directories fail', () => {
   assert.throws(() => loadConfig({ srcDir, home: home3, env: {} }), (e) => e.message.includes('is in the sandbox') && !e.message.includes('goes through'))
 })
 
+// The data volume's name of a tmp home, when the system has one (macOS).
+function dataVolumeName(home) {
+  const alias = path.join('/System/Volumes/Data', home)
+  return fs.existsSync(alias) ? alias : undefined
+}
+
+const DATA_VOLUME_MESSAGE = /goes through \/System\/Volumes\/Data, the data volume's other name/
+
+test('extraWrite dirs going through the data volume fail', { skip: !dataVolumeName(tmpHome()) && 'no /System/Volumes/Data' }, () => {
+  const outside = (home) => {
+    fs.mkdirSync(path.join(home, 'outside'))
+    fs.symlinkSync(path.join(home, 'outside'), path.join(home, 'notes/x.md'))
+  }
+  const cases = [
+    ['B written with the data volume', (alias) => `${alias}/notes/x.md`, () => {}],
+    ['B as a directory', (alias) => `${alias}/notes/x.md`, (home) => fs.mkdirSync(path.join(home, 'notes/x.md'))],
+    ['B replaced with an outside symlink', (alias) => `${alias}/notes/x.md`, outside],
+    ['B not overlapping A', (alias) => `${alias}/other`, () => {}],
+    ['B in lower case', (alias) => `${alias.replace('/System/Volumes/Data', '/system/volumes/data')}/notes/x.md`, () => {}],
+    ['B through a symlink to the data volume', () => '~/link/x.md', (home, alias) => fs.symlinkSync(`${alias}/notes`, path.join(home, 'link'))],
+  ]
+  for (const [name, dir, setup] of cases) {
+    const home = tmpHome()
+    const alias = dataVolumeName(home)
+    fs.mkdirSync(path.join(home, 'notes'))
+    setup(home, alias)
+    const msg = overlapLoad(home, { dir: dir(alias), files: ['*'] }) ?? ''
+    assert.match(msg, DATA_VOLUME_MESSAGE, name)
+    assert.doesNotMatch(msg, /which the sandbox can write/, name)
+  }
+  // A written with the data volume: A is refused, and B is not seen under A.
+  const home = tmpHome()
+  const msg = overlapLoad(home, { dir: '~/notes/x.md', files: ['*'] }, { dir: `${dataVolumeName(home)}/notes`, files: ['*.md'] }) ?? ''
+  assert.match(msg, new RegExp(`dir ${dataVolumeName(home)}/notes goes through /System/Volumes/Data,`))
+  assert.doesNotMatch(msg, /dir ~\/notes\/x\.md/)
+  // The sandbox's directories written with the data volume.
+  const home2 = tmpHome()
+  writeUser(home2, { extraWrite: [{ dir: '/System/Volumes/Data/private/tmp/claude/x', files: ['*'] }] })
+  assert.throws(() => loadConfig({ srcDir, home: home2, env: {} }), DATA_VOLUME_MESSAGE)
+})
+
+test('a place the sandbox can write before the data volume is reported first', { skip: !dataVolumeName(tmpHome()) && 'no /System/Volumes/Data' }, () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'notes'))
+  fs.mkdirSync(path.join(home, 'outside'))
+  fs.symlinkSync(`${dataVolumeName(home)}/outside`, path.join(home, 'notes/x.md'))
+  const msg = overlapLoad(home, { dir: '~/notes/x.md/sub', files: ['*'] }) ?? ''
+  assert.match(msg, /goes through .*notes\/x\.md, which the sandbox can write/)
+  assert.doesNotMatch(msg, DATA_VOLUME_MESSAGE)
+})
+
 test('extraWrite dirs with too many symlinks fail', () => {
   const home = tmpHome()
   fs.mkdirSync(path.join(home, 'end'))

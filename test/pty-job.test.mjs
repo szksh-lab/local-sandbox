@@ -262,6 +262,114 @@ test('the launcher does not stop if pty-session ended while draining, before end
   await closed
 })
 
+test('Ctrl-C and Ctrl-\\ while the launcher prepares to stop are dropped, and the launcher stops', async () => {
+  const sent = []
+  const { kills, stops, job, send, events, closed } = setup({ drainMs: 100, onStopSelf: () => sent.push(kills.length) })
+  send('pid 610')
+  send('stop 18')
+  await sleep(20)
+  job.signal('SIGINT')
+  job.signal('SIGQUIT')
+  await sleep(150)
+  assert.equal(stops(), 1)
+  // Nothing was sent to the command before the launcher stopped, and after fg
+  // only SIGCONT.
+  assert.equal(sent[0], 0)
+  assert.deepEqual(kills, [[-610, 'SIGCONT']])
+  events.end()
+  await closed
+})
+
+test('Ctrl-C is dropped while the launcher prepares to stop after a second stop', async () => {
+  const sent = []
+  const { kills, stops, job, send, events, closed } = setup({ drainMs: 100, onStopSelf: () => sent.push(kills.length) })
+  send('pid 615')
+  send(`stop ${SIGTSTP}`)
+  await sleep(20)
+  send(`stop ${SIGTSTP}`)
+  // The drain of the first stop ends (and gives up) while that of the second goes on.
+  await sleep(100)
+  job.signal('SIGINT')
+  await sleep(100)
+  assert.equal(stops(), 1)
+  assert.equal(sent[0], 0)
+  assert.deepEqual(kills, [[-615, 'SIGCONT']])
+  events.end()
+  await closed
+})
+
+test('a signal while the launcher is stopped is passed after it continues', async () => {
+  let job
+  const { kills, stops, send, events, closed, job: j } = setup({ onStopSelf: () => job.signal('SIGINT') })
+  job = j
+  send('pid 611')
+  send('stop 18')
+  await sleep(50)
+  assert.equal(stops(), 1)
+  assert.deepEqual(kills.slice(0, 2), [
+    [-611, 'SIGINT'],
+    [-611, 'SIGCONT'],
+  ])
+  events.end()
+  await closed
+})
+
+test('SIGTERM while the launcher prepares to stop is passed, and a Ctrl-C after it too', async () => {
+  const { kills, stops, job, send, events, closed } = setup({ drainMs: 100 })
+  send('pid 612')
+  send('stop 18')
+  await sleep(20)
+  job.signal('SIGTERM')
+  assert.deepEqual(kills, [
+    [-612, 'SIGTERM'],
+    [-612, 'SIGCONT'],
+  ])
+  // The command runs again: Ctrl-C reaches it at once.
+  job.signal('SIGINT')
+  assert.deepEqual(kills.slice(2), [
+    [-612, 'SIGINT'],
+    [-612, 'SIGCONT'],
+  ])
+  await sleep(150)
+  assert.equal(stops(), 0)
+  events.end()
+  await closed
+})
+
+test('a Ctrl-C after the command continued while the launcher prepared to stop is passed', async () => {
+  const { kills, stops, job, send, events, closed } = setup({ drainMs: 100 })
+  send('pid 613')
+  send('stop 18')
+  await sleep(20)
+  send('cont')
+  await sleep(10)
+  job.signal('SIGINT')
+  assert.deepEqual(kills, [
+    [-613, 'SIGINT'],
+    [-613, 'SIGCONT'],
+  ])
+  await sleep(150)
+  assert.equal(stops(), 0)
+  events.end()
+  await closed
+})
+
+test('a Ctrl-C after fg is passed', async () => {
+  const { kills, stops, job, send, events, closed } = setup()
+  send('pid 614')
+  send('stop 18')
+  await sleep(50)
+  assert.equal(stops(), 1)
+  const n = kills.length
+  job.signal('SIGINT')
+  assert.deepEqual(kills.slice(n), [
+    [-614, 'SIGINT'],
+    [-614, 'SIGCONT'],
+  ])
+  events.end()
+  await closed
+})
+
 test('after bg the input stays held until the launcher is in the foreground again', async () => {
   // stopSelf returns in the background (bg).
   const { relay, kills, stops, job, send, events, closed, state } = setup({ onStopSelf: (s) => (s.foreground = false) })
@@ -580,6 +688,24 @@ test('the command ended while checking: the launcher does not stop', async () =>
   await sleep(50)
   assert.equal(t.stops(), 0)
   assert.deepEqual(t.kills, [])
+  t.events.end()
+  await t.closed
+})
+
+test('a Ctrl-C while checking is dropped, and the launcher stops', async () => {
+  let t
+  t = setup({
+    isStopped: async () => {
+      t.job.signal('SIGINT')
+      return true
+    },
+  })
+  t.send('pid 627')
+  t.send(`stop ${SIGTSTP}`)
+  await sleep(50)
+  assert.equal(t.stops(), 1)
+  // Not passed: only the SIGCONT of fg after the launcher stopped.
+  assert.deepEqual(t.kills, [[-627, 'SIGCONT']])
   t.events.end()
   await t.closed
 })

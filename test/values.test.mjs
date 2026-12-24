@@ -16,6 +16,7 @@ import {
   parseValue,
   resolveCommand,
   runCommand,
+  runFile,
   signReply,
   valueSpecErrors,
 } from '../lib/values.mjs'
@@ -259,7 +260,7 @@ test('signReply says why gpg could not start', async () => {
   const dir = tmp()
   const gpg = path.join(dir, 'gpg')
   fs.writeFileSync(gpg, '#!/bin/sh\n', { mode: 0o644 })
-  // As the launcher's run: Buffers, and code 1 when err.code is not a number.
+  // As runFile: Buffers, and code 1 when err.code is not a number.
   const r = await new Promise((resolve) => {
     execFile(gpg, [], { encoding: 'buffer' }, (err, stdout, stderr) => {
       resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout, stderr, err })
@@ -269,4 +270,23 @@ test('signReply says why gpg could not start', async () => {
   assert.equal(reply.code, 1)
   assert.equal(Buffer.from(reply.stdout, 'base64').length, 0)
   assert.equal(Buffer.from(reply.stderr, 'base64').toString(), `local-sandbox: gpg: cannot run ${gpg}: EACCES\n`)
+})
+
+test('runFile returns the result of a command that does not read all of its input', async () => {
+  const input = Buffer.alloc(1024 * 1024, 0x61)
+  // Ends without reading stdin: the write fails with EPIPE, which must not
+  // be thrown (it would end the launcher).
+  const r = await runFile('/bin/sh', ['-c', 'exit 3'], { input })
+  assert.equal(r.code, 3)
+  assert.equal(r.stdinError?.code, 'EPIPE')
+  assert.equal(execFailure(r.err, '/bin/sh'), undefined)
+
+  const cat = await runFile('/bin/cat', [], { input })
+  assert.equal(cat.code, 0)
+  assert.ok(cat.stdout.equals(input))
+  assert.equal(cat.stdinError, undefined)
+
+  const none = await runFile('/bin/sh', ['-c', 'exit 0'])
+  assert.equal(none.code, 0)
+  assert.equal(none.stdinError, undefined)
 })

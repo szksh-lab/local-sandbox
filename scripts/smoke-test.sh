@@ -182,6 +182,15 @@ want "pty: fg resumes it with the keys" {got:after[\r\n]}
 expect "outer> "
 send "echo code=\$? same=\$(\[ \"\$(stty -g)\" = \"\$before\" \] && echo yes || echo no)\r"
 want "pty: exit code and terminal settings after Ctrl-Z" {code=5 same=yes[\r\n]}
+# A signal to the launcher reaches the command, which handles it and ends
+# with its own code (pty-session in between is not ended by it).
+send "$env(SBX) /bin/bash --norc --noprofile -c 'trap \"echo got-term; sleep 1; exit 9\" TERM; echo term-ready; while :; do sleep 0.2; done'\r"
+want "pty: TERM starts" {term-ready[\r\n]}
+exec /usr/bin/pkill -TERM -f {libexec/local-sandbox launcher .*term-ready}
+want "pty: TERM reaches the command" {got-term[\r\n]}
+expect "outer> "
+send "echo code=\$?\r"
+want "pty: the command's exit code after TERM" {code=9[\r\n]}
 # In the background the launcher must neither stop (SIGTTOU) nor put its
 # terminal settings over the outer shell's when it exits.
 send "$env(SBX) /bin/bash --norc --noprofile -c 'echo started; sleep 2; exit 6'\r"
@@ -204,7 +213,7 @@ expect eof
 EOF
 pty_out=$(run /usr/bin/env SBX="$install/bin/sbx" /usr/bin/expect -f "$tmp/pty.exp" 2>&1 || true)
 grep '^RESULT' <<<"$pty_out" | sed 's/^RESULT //' || true
-if [ "$(grep -c '^RESULT ok' <<<"$pty_out")" != 16 ]; then
+if [ "$(grep -c '^RESULT ok' <<<"$pty_out")" != 19 ]; then
   echo "FAIL interactive: [$pty_out]"
   failed=1
 fi

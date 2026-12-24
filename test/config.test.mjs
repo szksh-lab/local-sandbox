@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { extraWriteRules, loadConfig, mergeConfig, oauthCallbackPort, placesOf, resolveExtraWrite, scanExtraWrite, staticErrors, targetsOverlap, userConfigPath, writableRoots } from '../lib/config.mjs'
 import { ReplacedError } from '../lib/replace.mjs'
+import { makeTmpdir } from './tmpdir.mjs'
 
 const srcDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 function tmpHome() {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-config-')))
+  return fs.realpathSync(makeTmpdir('sbx-config-'))
 }
 
 function writeUser(home, obj) {
@@ -50,6 +50,37 @@ test('a user config in a place the sandbox writes fails', () => {
   fs.mkdirSync(path.join(xdg, 'local-sandbox'), { recursive: true })
   fs.writeFileSync(path.join(xdg, 'local-sandbox/config.json'), '{}')
   assert.throws(() => loadConfig({ srcDir, home, env: { XDG_CONFIG_HOME: xdg } }), /sandbox can write/)
+})
+
+test('a user config through a symlink in a place the sandbox writes fails, even if it is missing', () => {
+  const home = tmpHome()
+  const share = path.join(home, '.local/share/local-sandbox')
+  fs.mkdirSync(path.join(home, 'safe/local-sandbox'), { recursive: true })
+  fs.writeFileSync(path.join(home, 'safe/local-sandbox/config.json'), '{}')
+  fs.mkdirSync(share, { recursive: true })
+  fs.symlinkSync(path.join(home, 'safe'), path.join(share, 'xdg'))
+  const xdg = path.join(share, 'xdg')
+  assert.throws(() => loadConfig({ srcDir, home, env: { XDG_CONFIG_HOME: xdg } }), (e) => e.message.includes(`${xdg}/local-sandbox/config.json goes through ${share}, which the sandbox can write`))
+  // Missing: the sandbox could have removed it after it was read.
+  fs.rmSync(path.join(home, 'safe/local-sandbox/config.json'))
+  assert.throws(() => loadConfig({ srcDir, home, env: { XDG_CONFIG_HOME: xdg } }), /goes through .*, which the sandbox can write/)
+  assert.throws(() => loadConfig({ srcDir, home, env: { XDG_CONFIG_HOME: path.join(share, 'none') } }), /goes through .*, which the sandbox can write/)
+})
+
+test('caCerts and claudePath through a symlink in a place the sandbox writes fail', () => {
+  const home = tmpHome()
+  const share = path.join(home, '.local/share/local-sandbox')
+  fs.mkdirSync(path.join(home, 'safe'), { recursive: true })
+  fs.writeFileSync(path.join(home, 'safe/ca.pem'), '')
+  fs.writeFileSync(path.join(home, 'safe/claude'), '')
+  fs.mkdirSync(share, { recursive: true })
+  fs.symlinkSync(path.join(home, 'safe'), path.join(share, 'a'))
+  writeUser(home, { caCerts: [{ path: '~/.local/share/local-sandbox/a/ca.pem' }], claudePath: '~/.local/share/local-sandbox/a/claude' })
+  assert.throws(() => loadConfig({ srcDir, home, env: {} }), (e) =>
+    e.message.includes(`caCerts[0]: ${share}/a/ca.pem goes through ${share}, which the sandbox can write`) &&
+    e.message.includes(`claudePath: ${share}/a/claude goes through ${share}, which the sandbox can write`))
+  writeUser(home, { caCerts: [{ path: '~/safe/ca.pem' }], claudePath: '~/safe/claude' })
+  assert.doesNotThrow(() => loadConfig({ srcDir, home, env: {} }))
 })
 
 test('extraWrite patterns are restricted', () => {
@@ -161,6 +192,57 @@ test('extraWrite dirs going through the sandbox directories fail', () => {
   const home3 = tmpHome()
   writeUser(home3, { extraWrite: [{ dir: '~/.local/share/local-sandbox/x', files: ['*'] }] })
   assert.throws(() => loadConfig({ srcDir, home: home3, env: {} }), (e) => e.message.includes('is in the sandbox') && !e.message.includes('goes through'))
+})
+
+// The data volume's name of a tmp home, when the system has one (macOS).
+function dataVolumeName(home) {
+  const alias = path.join('/System/Volumes/Data', home)
+  return fs.existsSync(alias) ? alias : undefined
+}
+
+const DATA_VOLUME_MESSAGE = /goes through \/System\/Volumes\/Data, the data volume's other name/
+
+test('extraWrite dirs going through the data volume fail', { skip: !dataVolumeName(tmpHome()) && 'no /System/Volumes/Data' }, () => {
+  const outside = (home) => {
+    fs.mkdirSync(path.join(home, 'outside'))
+    fs.symlinkSync(path.join(home, 'outside'), path.join(home, 'notes/x.md'))
+  }
+  const cases = [
+    ['B written with the data volume', (alias) => `${alias}/notes/x.md`, () => {}],
+    ['B as a directory', (alias) => `${alias}/notes/x.md`, (home) => fs.mkdirSync(path.join(home, 'notes/x.md'))],
+    ['B replaced with an outside symlink', (alias) => `${alias}/notes/x.md`, outside],
+    ['B not overlapping A', (alias) => `${alias}/other`, () => {}],
+    ['B in lower case', (alias) => `${alias.replace('/System/Volumes/Data', '/system/volumes/data')}/notes/x.md`, () => {}],
+    ['B through a symlink to the data volume', () => '~/link/x.md', (home, alias) => fs.symlinkSync(`${alias}/notes`, path.join(home, 'link'))],
+  ]
+  for (const [name, dir, setup] of cases) {
+    const home = tmpHome()
+    const alias = dataVolumeName(home)
+    fs.mkdirSync(path.join(home, 'notes'))
+    setup(home, alias)
+    const msg = overlapLoad(home, { dir: dir(alias), files: ['*'] }) ?? ''
+    assert.match(msg, DATA_VOLUME_MESSAGE, name)
+    assert.doesNotMatch(msg, /which the sandbox can write/, name)
+  }
+  // A written with the data volume: A is refused. (B may be reported too: the
+  // realpath of Bun gives the usual name of A, that of Node does not.)
+  const home = tmpHome()
+  const msg = overlapLoad(home, { dir: '~/notes/x.md', files: ['*'] }, { dir: `${dataVolumeName(home)}/notes`, files: ['*.md'] }) ?? ''
+  assert.match(msg, new RegExp(`dir ${dataVolumeName(home)}/notes goes through /System/Volumes/Data,`))
+  // The sandbox's directories written with the data volume.
+  const home2 = tmpHome()
+  writeUser(home2, { extraWrite: [{ dir: '/System/Volumes/Data/private/tmp/claude/x', files: ['*'] }] })
+  assert.throws(() => loadConfig({ srcDir, home: home2, env: {} }), DATA_VOLUME_MESSAGE)
+})
+
+test('a place the sandbox can write before the data volume is reported first', { skip: !dataVolumeName(tmpHome()) && 'no /System/Volumes/Data' }, () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'notes'))
+  fs.mkdirSync(path.join(home, 'outside'))
+  fs.symlinkSync(`${dataVolumeName(home)}/outside`, path.join(home, 'notes/x.md'))
+  const msg = overlapLoad(home, { dir: '~/notes/x.md/sub', files: ['*'] }) ?? ''
+  assert.match(msg, /goes through .*notes\/x\.md, which the sandbox can write/)
+  assert.doesNotMatch(msg, DATA_VOLUME_MESSAGE)
 })
 
 test('extraWrite dirs with too many symlinks fail', () => {

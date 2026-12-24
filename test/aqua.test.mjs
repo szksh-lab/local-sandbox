@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { prepareAquaRoot } from '../lib/aqua.mjs'
+import { makeTmpdir } from './tmpdir.mjs'
 
 // A layout like the launcher's: share/{aqua,aqua-policies,cache,repos}, an
 // outside aqua root, and a work dir on the same volume.
 function setup() {
-  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aqua-test-')))
+  const d = fs.realpathSync(makeTmpdir('aqua-test-'))
   const share = path.join(d, 'share')
   const host = path.join(d, 'host/policies')
   const workDir = path.join(d, 'state-tmp')

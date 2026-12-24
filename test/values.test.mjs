@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { test } from 'node:test'
@@ -10,10 +9,12 @@ import {
   GPG_PROGRAM_REGEXP,
   SIGNING_CONFIG_REGEXP,
   certificateBlocks,
+  collectCaCerts,
   configFileError,
   execFailure,
   filteredPath,
   gpgProgramFrom,
+  linkChainError,
   headerLines,
   parseValue,
   resolveCommand,
@@ -24,9 +25,10 @@ import {
   startConfigFiles,
   valueSpecErrors,
 } from '../lib/values.mjs'
+import { makeTmpdir } from './tmpdir.mjs'
 
 function tmp() {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-values-')))
+  return fs.realpathSync(makeTmpdir('sbx-values-'))
 }
 
 function exe(p, body = '#!/bin/sh\necho ok\n') {
@@ -67,6 +69,76 @@ test('every symlink hop must be outside the places the sandbox writes', () => {
   // A link chain fully outside is returned as the link, not its target.
   fs.symlinkSync(path.join(d, 'safe/real'), path.join(d, 'bin/tool3'))
   assert.equal(resolveCommand('tool3', { pathEnv: `${d}/bin`, roots: [writable], home: d }), path.join(d, 'bin/tool3'))
+})
+
+// A symlink in a place the sandbox writes can be pointed elsewhere after the
+// check, so a way through it is refused even when it points outside now.
+test('a way through a symlink in a place the sandbox writes is refused', async () => {
+  const d = tmp()
+  const w = path.join(d, 'w')
+  exe(path.join(d, 'safe/tool'))
+  fs.writeFileSync(path.join(d, 'safe/cfg'), '')
+  fs.writeFileSync(path.join(d, 'safe/ca.pem'), '-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n')
+  fs.mkdirSync(w)
+  fs.symlinkSync(path.join(d, 'safe'), path.join(w, 'a'))
+  const roots = [w]
+  assert.equal(linkChainError(path.join(d, 'safe/tool'), roots), undefined)
+  assert.equal(linkChainError(path.join(w, 'a/tool'), roots), `${w}/a/tool goes through ${w}, which the sandbox can write`)
+  assert.throws(() => resolveCommand(path.join(w, 'a/tool'), { pathEnv: '', roots, home: d }), /goes through .*, which the sandbox can write/)
+  assert.throws(() => resolveCommand('tool', { pathEnv: `${w}/a`, roots, home: d }), /not found/)
+  assert.equal(filteredPath(`${w}/a:${d}/safe`, roots), `${d}/safe`)
+  assert.match(configFileError(path.join(w, 'a/cfg'), roots), /goes through .*, which the sandbox can write/)
+  assert.match(configFileError(path.join(w, 'a/missing'), roots), /goes through .*, which the sandbox can write/)
+  // A link outside that goes through the link inside.
+  fs.mkdirSync(path.join(d, 'bin'))
+  fs.symlinkSync(path.join(w, 'a/tool'), path.join(d, 'bin/tool'))
+  assert.throws(() => resolveCommand('tool', { pathEnv: `${d}/bin`, roots, home: d }), /goes through .*, which the sandbox can write/)
+  // caCerts are skipped when read.
+  const logs = []
+  const blocks = await collectCaCerts({ caCerts: [{ path: path.join(w, 'a/ca.pem') }, { path: path.join(d, 'safe/ca.pem') }] }, { roots, home: d, log: (m) => logs.push(m) })
+  assert.equal(blocks.length, 1)
+  assert.deepEqual(logs, [`caCerts[0]: ${w}/a/ca.pem goes through ${w}, which the sandbox can write`])
+})
+
+test('the way to a file takes ".." as the OS does', () => {
+  const d = tmp()
+  const s = path.join(d, 's')
+  const w = path.join(d, 'w')
+  fs.mkdirSync(path.join(s, 'x'), { recursive: true })
+  fs.mkdirSync(path.join(w, 'd'), { recursive: true })
+  exe(path.join(s, 'x/f'))
+  exe(path.join(w, 'f'))
+  // s/gpg -> x/link/../f, where x/link is a directory in w: the OS opens w/f.
+  fs.symlinkSync('../../w/d', path.join(s, 'x/link'))
+  fs.symlinkSync('x/link/../f', path.join(s, 'gpg'))
+  assert.equal(fs.realpathSync(path.join(s, 'gpg')), path.join(w, 'f'))
+  assert.equal(linkChainError(path.join(s, 'gpg'), [w]), `${s}/gpg goes through ${w}, which the sandbox can write`)
+  // ".." in the path itself, after a symlinked directory.
+  assert.match(linkChainError(`${s}/x/link/../f`, [w]), /goes through .*, which the sandbox can write/)
+  // Not writable: the file the OS opens is checked, whether or not s/x/f exists.
+  fs.rmSync(path.join(s, 'x/f'))
+  assert.equal(linkChainError(path.join(s, 'gpg'), [path.join(d, 'other')]), undefined)
+})
+
+test('letter case and normalization are not told apart', () => {
+  const d = tmp()
+  const w = path.join(d, 'w')
+  exe(path.join(w, 'tool'))
+  // On a case-insensitive file system W is w; elsewhere it is refused anyway.
+  assert.match(linkChainError(path.join(d, 'W/tool'), [w]), /which the sandbox can write/)
+  assert.equal(filteredPath(`${d}/W`, [w]), '')
+  assert.match(linkChainError(path.join(d, 'cafe\u0301/x'), [path.join(d, 'caf\u00e9')]), /which the sandbox can write/)
+})
+
+test('too many symlinks, a missing file, and a directory are refused', () => {
+  const d = tmp()
+  fs.symlinkSync('loop2', path.join(d, 'loop1'))
+  fs.symlinkSync('loop1', path.join(d, 'loop2'))
+  assert.equal(linkChainError(path.join(d, 'loop1'), []), `${d}/loop1 has too many symlinks`)
+  assert.equal(filteredPath(`${d}/loop1:/usr/bin`, []), '/usr/bin')
+  assert.equal(linkChainError(path.join(d, 'missing'), []), `${d}/missing does not exist`)
+  assert.equal(linkChainError(path.join(d, 'missing'), [], { missingOk: true }), undefined)
+  assert.equal(linkChainError(d, []), `${d} is not a file`)
 })
 
 test('values are parsed by format', () => {

@@ -1,7 +1,7 @@
 ---
-# Run the unit tests that need no macOS, and lint. The rest of the tests is run on
-# a Mac by hand (see "Test" in README), because macOS runners are often not
-# available.
+# Run the unit tests that need no macOS, lint, and build and test the Linux
+# archives. The tests of macOS are run on a Mac by hand (see "Test" in README),
+# because macOS runners are often not available.
 name: test (workflow_call)
 on: workflow_call
 permissions: {}
@@ -27,6 +27,11 @@ jobs:
           sudo sysctl -w kernel.core_pattern=core
           ulimit -c 0
           bun test
+
+  linux:
+    uses: ./.github/workflows/wc_build_linux.yaml
+    permissions:
+      contents: read
 
   test-workflow:
     # renovate-config-validator, ghalint, and typos

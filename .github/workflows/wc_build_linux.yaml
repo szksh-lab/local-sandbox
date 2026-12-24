@@ -1,0 +1,102 @@
+---
+# Test and build the Linux archives, and start real sandboxes from them on every
+# supported version of Ubuntu and CPU.
+name: build for Linux (workflow_call)
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: The version to build (default v0.0.0-<commit>)
+        required: false
+        default: ""
+        type: string
+permissions: {}
+jobs:
+  build:
+    # The oldest supported version: what is built there runs on newer ones.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aquaproj/aqua-installer@966f80266c2191b1b85ff936343ebb7b6d5b9ac1 # v4.2.1
+        with:
+          aqua_version: v2.66.7
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: scripts/build-pty.sh
+      # Tests of socat-session need socat. For core_pattern, see wc_test.yaml.
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q socat
+          sudo sysctl -w kernel.core_pattern=core
+          ulimit -c 0
+          bun test
+      - run: scripts/build.sh ${VERSION:+"$VERSION"}
+        env:
+          VERSION: ${{ inputs.version }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux_${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.txt
+          compression-level: 0 # Already compressed
+
+  smoke-test:
+    needs: [build]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-linux_${{ matrix.arch }}
+          path: dist
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap socat ripgrep expect
+      - name: Without the AppArmor profile, it refuses to start and tells why
+        run: |
+          mkdir "$RUNNER_TEMP/ls"
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/ls"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          if out=$("$RUNNER_TEMP/ls/local-sandbox/bin/sbx" /bin/echo ran 2>&1); then
+            echo "::error::It started: $out"
+            exit 1
+          fi
+          echo "$out"
+          grep -q 'cannot start a sandbox' <<< "$out"
+          grep -q 'AppArmor' <<< "$out"
+      - name: Add the AppArmor profile as README tells
+        run: |
+          awk '/^<!-- The CI runs this block/ { on = 1; next } on && /^```$/ { exit } on && !/^```/' README.md > "$RUNNER_TEMP/apparmor.sh"
+          grep -q apparmor_parser "$RUNNER_TEMP/apparmor.sh"
+          bash -euxo pipefail "$RUNNER_TEMP/apparmor.sh"
+      - run: scripts/smoke-test.sh

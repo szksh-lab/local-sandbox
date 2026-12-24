@@ -275,7 +275,6 @@ Arrays in your file are appended to the defaults (you cannot remove a default en
 
 | key | merge | meaning |
 |-----|-------|---------|
-|-----|---------|
 | `github` | replaced | `orgs`: organizations you can push to and whose tokens are used (the first is the default; narrow with `SBX_ORGS`). `token`: the value command printing the token of `{org}`. Without organizations, GitHub is read without a token and nothing is written (see "Credentials") |
 | `inject` | appended | Headers to add to requests to other APIs (see "Credentials") |
 | `caCerts` | appended | CA certificates to trust: `{"path": "..."}` or `{"command": [...]}` printing PEM. Used by the proxy and in the sandbox. Elements that fail are skipped. A `path` in a place the sandbox can write stops the launcher |

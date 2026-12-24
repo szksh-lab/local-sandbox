@@ -128,12 +128,13 @@ check "caCerts: no duplicate" "" "$(awk "$certs" "$tmp/bundle2" | sort | uniq -d
 check "caCerts: the CA is added" 1 "$(awk "$certs" "$tmp/bundle2" | grep -cxF "$(awk "$certs" "$tmp/ca.pem")")"
 check "caCerts: nothing else is added" "$(($(grep -c 'BEGIN CERTIFICATE' "$tmp/bundle") + 1))" "$(grep -c 'BEGIN CERTIFICATE' "$tmp/bundle2")"
 
-# sclaude with a fake claude, and a fake token GitHub refuses (401, not the
-# 200 of a request without a token: the proxy added it).
+# sclaude with a fake claude, and a fake token GitHub refuses, which tells that
+# the proxy added it. The second message is what GitHub answers (403) after many
+# bad tokens from one address, as those shared by the runners of GitHub.
 cat >"$tmp/claude" <<EOF
 #!/bin/bash
 echo "args: \$*"
-$code https://api.github.com/zen -H 'Authorization: token sbx-org-example-org'
+/usr/bin/curl -sS -m 20 https://api.github.com/zen -H 'Authorization: token sbx-org-example-org'
 EOF
 chmod +x "$tmp/claude"
 cat >"$config" <<EOF
@@ -143,7 +144,7 @@ cat >"$config" <<EOF
   "inject": [{ "url": "https://registry.npmjs.org", "headers": [{ "name": "X-Smoke-Test", "fixed": "1" }] }]
 }
 EOF
-match "sclaude" "^args: --add-dir .* --foo"$'\n'"401$" "$(run "$install/bin/sclaude" --foo)"
+match "sclaude" "^args: --add-dir .* --foo"$'\n'".*(Bad credentials|Maximum number of login attempts exceeded)" "$(run "$install/bin/sclaude" --foo)"
 
 # Interactive: the sandbox gets a pty of the launcher's, which relays keys,
 # Ctrl-C, output and the window size, and leaves the terminal as it was.

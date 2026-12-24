@@ -38,6 +38,12 @@ check "linux: a hidden directory to start in" "1" "$( (cd "$home/.ssh" && status
 match "linux: it says why" "is hidden from the sandbox" "$( (cd "$home/.ssh" && env -i HOME="$home" USER="$USER" PATH=/usr/bin:/bin "$install/bin/sbx" /bin/true </dev/null 2>&1) || true)"
 rm "$config"
 
+# Each entry takes mounts, whose arguments get longer than one argument of a
+# program may be.
+(cd "$home" && for i in $(seq 1000); do echo "$i" >"an-entry-with-a-rather-long-name-$i"; done)
+check "linux: many entries in the home directory" "1000 1000" "$(sbx /bin/bash -c 'ls ~ | grep -c an-entry; cat ~/an-entry-with-a-rather-long-name-1000' | xargs)"
+rm "$home"/an-entry-*
+
 # Settings that are not supported.
 mkdir -p "$home/notes"
 printf '{"extraWrite":[{"dir":"%s","files":["*.md"]}]}\n' "$home/notes" >"$config"

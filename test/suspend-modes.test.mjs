@@ -49,6 +49,18 @@ test('in the foreground, stop turns on what the command left off, and resume tur
   assert.equal(o.relay.events.at(-1), `${E}[?7h${E}[?25h`)
 })
 
+test('stop holds the output before it waits for the foreground check', async () => {
+  const o = pty(1, `${E}[?7l`)
+  const modes = new SuspendModes({ outPtys: [o] })
+  let answer
+  const done = modes.stop({ foreground: new Promise((r) => (answer = r)) })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(o.relay.events, ['hold'])
+  answer(true)
+  await done
+  assert.deepEqual(o.relay.events, ['hold', `${E}[?7h`])
+})
+
 test('stop writes nothing for modes the command did not leave off, and nothing without output ptys', async () => {
   const o = pty(1, `${E}[?7l${E}[?7h${E}[?25l`)
   const modes = new SuspendModes({ outPtys: [o, { fd: 2 }] })
@@ -138,8 +150,8 @@ function control({ hasOutput = true, foreground = true } = {}) {
   const state = { ended: false, foreground }
   let gate
   const modes = {
-    stop: async ({ foreground: fg }) => {
-      events.push(`stop:${fg}`)
+    stop: async ({ foreground }) => {
+      events.push(`stop:${await foreground}`)
       if (gate) await gate.promise
     },
     resume: ({ foreground: fg }) => events.push(`resume:${fg}`),

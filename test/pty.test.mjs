@@ -9,6 +9,7 @@ import { TermFilter } from '../lib/term-filter.mjs'
 import { Relay, foregroundOf, loadNative, nativePath, nonPtyPlan, openPty, ptyStdio, setOutputOnly, terminalGone } from '../lib/pty.mjs'
 
 const srcDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
+const noPty = !fs.existsSync(nativePath(srcDir)) && 'needs the native module of node-pty (on Linux scripts/build-pty.sh builds it)'
 
 test('ptyStdio gives the pty to stdin and stdout, and to stderr only if it is a terminal', () => {
   assert.deepEqual(ptyStdio(true, 9), [9, 9, 9])
@@ -84,7 +85,7 @@ const shq = (v) => `'${v.replaceAll("'", "'\\''")}'`
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const exitOf = (child) => new Promise((resolve) => child.on('exit', resolve))
 
-test('relays input and output through a pty that is the controlling terminal', { skip: process.platform !== 'darwin' }, async () => {
+test('relays input and output through a pty that is the controlling terminal', { skip: noPty }, async () => {
   const { stdin, stdout, relay, child } = run('tty >/dev/null && echo tty-ok; [ -t 0 ] && [ -t 1 ] && echo isatty; read x; echo "got:$x"; stty size')
   relay.start()
   setTimeout(() => stdin.emit('data', Buffer.from('hello\n')), 200)
@@ -100,7 +101,7 @@ test('relays input and output through a pty that is the controlling terminal', {
   assert.deepEqual(stdin.raw, [true, false])
 })
 
-test('Ctrl-C through the pty signals the command', { skip: process.platform !== 'darwin' }, async () => {
+test('Ctrl-C through the pty signals the command', { skip: noPty }, async () => {
   const { stdin, relay, child } = run('trap "exit 7" INT; sleep 5 & wait')
   relay.start()
   setTimeout(() => stdin.emit('data', Buffer.from('\x03')), 300)
@@ -109,7 +110,7 @@ test('Ctrl-C through the pty signals the command', { skip: process.platform !== 
   assert.equal(code, 7)
 })
 
-test('resizes the pty with the terminal', { skip: process.platform !== 'darwin' }, async () => {
+test('resizes the pty with the terminal', { skip: noPty }, async () => {
   const { stdout, relay, child } = run('trap "stty size; exit 0" WINCH; sleep 5 & wait')
   relay.start()
   setTimeout(() => {
@@ -124,7 +125,7 @@ test('resizes the pty with the terminal', { skip: process.platform !== 'darwin' 
   assert.match(stdout.text(), /20 50/)
 })
 
-test('a large paste is relayed to a program that reads it late', { skip: process.platform !== 'darwin' }, async () => {
+test('a large paste is relayed to a program that reads it late', { skip: noPty }, async () => {
   const { stdin, stdout, relay, child } = run('stty raw -echo; sleep 1; head -c 300000 | wc -c')
   relay.start()
   setTimeout(() => stdin.emit('data', Buffer.alloc(300000, 'a')), 200)
@@ -140,7 +141,7 @@ test('a large paste is relayed to a program that reads it late', { skip: process
   assert.ok(ticks > 5)
 })
 
-test('the terminal leaves raw mode when the command lets the pty go but keeps running', { skip: process.platform !== 'darwin' }, async () => {
+test('the terminal leaves raw mode when the command lets the pty go but keeps running', { skip: noPty }, async () => {
   const { stdin, relay, child } = run('exec </dev/null >/dev/null 2>&1; sleep 1')
   relay.start()
   await relay.waitEnd(1000)
@@ -152,7 +153,7 @@ test('the terminal leaves raw mode when the command lets the pty go but keeps ru
   assert.deepEqual(stdin.raw, [true, false])
 })
 
-test('suspend holds the keys and leaves raw mode; resume relays them and the new size', { skip: process.platform !== 'darwin' }, async () => {
+test('suspend holds the keys and leaves raw mode; resume relays them and the new size', { skip: noPty }, async () => {
   const { stdin, stdout, term, relay, child } = run('read x; echo "got:$x"; stty size')
   relay.start()
   relay.suspend()
@@ -178,7 +179,7 @@ test('suspend holds the keys and leaves raw mode; resume relays them and the new
   assert.deepEqual(stdin.raw, [true, false, true, false])
 })
 
-test('resume twice relays each key once', { skip: process.platform !== 'darwin' }, async () => {
+test('resume twice relays each key once', { skip: noPty }, async () => {
   const { stdin, stdout, relay, child } = run('read x; echo "got:$x"')
   relay.start()
   relay.suspend()
@@ -191,7 +192,7 @@ test('resume twice relays each key once', { skip: process.platform !== 'darwin' 
   assert.match(stdout.text(), /got:ab\r?\n/)
 })
 
-test('queued keys keep going to the pty while suspended, without reading the terminal', { skip: process.platform !== 'darwin' }, async () => {
+test('queued keys keep going to the pty while suspended, without reading the terminal', { skip: noPty }, async () => {
   const { stdin, stdout, relay, child } = run('stty raw -echo; sleep 1; head -c 300000 | wc -c')
   relay.start()
   // After stty raw: a line of the cooked mode holds only 1024 bytes.
@@ -209,7 +210,7 @@ test('queued keys keep going to the pty while suspended, without reading the ter
   assert.match(stdout.text(), /300000/)
 })
 
-test('in the background the relay starts with the input held and the terminal as it is', { skip: process.platform !== 'darwin' }, async () => {
+test('in the background the relay starts with the input held and the terminal as it is', { skip: noPty }, async () => {
   const { stdin, stdout, relay, child } = run('read -t 2 x; echo "got:${x:-none}"', { foreground: false })
   relay.start()
   assert.equal(relay.suspended, true)
@@ -223,7 +224,7 @@ test('in the background the relay starts with the input held and the terminal as
   assert.deepEqual(stdin.raw, [])
 })
 
-test('the terminal mode is not changed in the background, where the outer shell has it', { skip: process.platform !== 'darwin' }, async () => {
+test('the terminal mode is not changed in the background, where the outer shell has it', { skip: noPty }, async () => {
   const { stdin, term, relay, child } = run('sleep 0.3')
   relay.start()
   term.foreground = false
@@ -234,7 +235,7 @@ test('the terminal mode is not changed in the background, where the outer shell 
   assert.deepEqual(stdin.raw, [true])
 })
 
-test('drain waits while output keeps coming, until it is quiet', { skip: process.platform !== 'darwin' }, async () => {
+test('drain waits while output keeps coming, until it is quiet', { skip: noPty }, async () => {
   // Output every 5 ms for 200 ms, then nothing. A timer of the runtime, not
   // a process per line: a gap over QUIET_MS would end the drain rightly.
   const writer = `const t = Date.now(); const i = setInterval(() => { console.log('tick'); if (Date.now() - t > 200) { clearInterval(i); console.log('last') } }, 5)`
@@ -253,7 +254,7 @@ test('drain waits while output keeps coming, until it is quiet', { skip: process
   assert.match(stdout.text(), /last/)
 })
 
-test('drain returns after a moment when the output never stops', { skip: process.platform !== 'darwin' }, async () => {
+test('drain returns after a moment when the output never stops', { skip: noPty }, async () => {
   const { relay, child } = run('while :; do echo x; /bin/sleep 0.005; done')
   relay.start()
   await sleep(20)
@@ -266,7 +267,7 @@ test('drain returns after a moment when the output never stops', { skip: process
   assert.ok(took >= 150 && took <= 400, `drain took ${took} ms`)
 })
 
-test('drain waits while the output is being written to a slow terminal', { skip: process.platform !== 'darwin' }, async () => {
+test('drain waits while the output is being written to a slow terminal', { skip: noPty }, async () => {
   // 2000 bytes and END at once, then nothing. The pty is read 1024 bytes at a
   // time, and the next read waits for the write: two writes of 40 ms each.
   const { stdout, relay, child } = run(`stty -opost; head -c 2000 /dev/zero | tr '\\0' x; echo END; sleep 2`, { delay: 40 })
@@ -283,7 +284,7 @@ test('drain waits while the output is being written to a slow terminal', { skip:
   assert.ok(took <= 400, `drain took ${took} ms`)
 })
 
-test('drain counts the quiet moment from the end of the last write to the terminal', { skip: process.platform !== 'darwin' }, async () => {
+test('drain counts the quiet moment from the end of the last write to the terminal', { skip: noPty }, async () => {
   // One write of 40 ms, then nothing: the drain ends QUIET_MS after the
   // write, not when it ends (the pty is read again only then).
   const { stdout, relay, child } = run('echo x; sleep 2', { delay: 40 })
@@ -298,7 +299,7 @@ test('drain counts the quiet moment from the end of the last write to the termin
   assert.ok(took >= 50 && took <= 400, `drain took ${took} ms`)
 })
 
-test('drain returns after a moment when a write to the terminal never ends', { skip: process.platform !== 'darwin' }, async () => {
+test('drain returns after a moment when a write to the terminal never ends', { skip: noPty }, async () => {
   const { stdout, relay, child } = run('echo x; sleep 2', { delay: Infinity })
   relay.start()
   while (!stdout.text().includes('x')) await sleep(2)
@@ -338,7 +339,7 @@ function runOutput(script, { size = { columns: 90, rows: 25 }, onResize, filter,
   return { stdout, relay, child }
 }
 
-test('an output pty passes the bytes as they are, cannot be read, and is no controlling terminal', { skip: process.platform !== 'darwin' }, async () => {
+test('an output pty passes the bytes as they are, cannot be read, and is no controlling terminal', { skip: noPty }, async () => {
   const { stdout, relay, child } = runOutput(
     '[ -t 1 ] && echo isatty; stty size <&1; printf "a\\nb\\n"; read -t 1 x <&2 || echo read-failed; (exec 3</dev/tty) 2>/dev/null || echo no-ctty',
   )
@@ -357,7 +358,7 @@ test('an output pty passes the bytes as they are, cannot be read, and is no cont
   assert.match(out, /no-ctty/)
 })
 
-test('an output pty is resized, and onResize is called only when the size changes', { skip: process.platform !== 'darwin' }, async () => {
+test('an output pty is resized, and onResize is called only when the size changes', { skip: noPty }, async () => {
   let resized = 0
   const { stdout, relay, child } = runOutput('sleep 0.6; stty size <&1', { onResize: () => resized++ })
   relay.start()
@@ -376,7 +377,7 @@ test('an output pty is resized, and onResize is called only when the size change
   assert.match(stdout.text(), /20 50/)
 })
 
-test('an output pty with a filter writes only what the filter passes', { skip: process.platform !== 'darwin' }, async () => {
+test('an output pty with a filter writes only what the filter passes', { skip: noPty }, async () => {
   const filter = new TermFilter()
   // A query, colored text, and an OSC split by a pause (two reads), never ended.
   const { stdout, relay, child } = runOutput("printf 'a\\033[6nb\\033[31mc\\033[m\\n\\033]0;'; sleep 0.2; printf 'title\\n'", { filter })
@@ -389,7 +390,7 @@ test('an output pty with a filter writes only what the filter passes', { skip: p
   assert.deepEqual(filter.stats(), { count: 2, samples: ['\\x1B[6n', '\\x1B]0;title\\x0A'] })
 })
 
-test('an output pty with a filter ends a link the command left open, once, with the output', { skip: process.platform !== 'darwin' }, async () => {
+test('an output pty with a filter ends a link the command left open, once, with the output', { skip: noPty }, async () => {
   const filter = new TermFilter()
   const { stdout, relay, child } = runOutput("printf 'a\\033]8;;https://example.com/\\033\\\\link'", { filter })
   relay.start()
@@ -402,7 +403,7 @@ test('an output pty with a filter ends a link the command left open, once, with 
   assert.equal(stdout.text(), 'a\x1b]8;;https://example.com/\x1b\\link\x1b]8;;\x1b\\')
 })
 
-test('an output pty with a filter ends a link left open while the command runs, and not again when closed', { skip: process.platform !== 'darwin' }, async () => {
+test('an output pty with a filter ends a link left open while the command runs, and not again when closed', { skip: noPty }, async () => {
   const filter = new TermFilter()
   const { stdout, relay, child } = runOutput("printf '\\033]8;;https://example.com/\\033\\\\link'; sleep 5", { filter })
   relay.start()
@@ -420,7 +421,7 @@ test('an output pty with a filter ends a link left open while the command runs, 
 const ALL_BACK = '\x1b[0m\x1b[?25h\x1b(B\x1b[?7h'
 const ALL_STATES = ['sgr', 'cursor', 'charset', 'autowrap']
 
-test('an output pty with a filter sets back the states the command left changed when it is closed', { skip: process.platform !== 'darwin' }, async () => {
+test('an output pty with a filter sets back the states the command left changed when it is closed', { skip: noPty }, async () => {
   const filter = new TermFilter()
   const { stdout, relay, child } = runOutput("printf 'a\\033[31mb'", { filter })
   relay.start()
@@ -434,7 +435,7 @@ test('an output pty with a filter sets back the states the command left changed 
   assert.equal(stdout.text(), 'a\x1b[31mb\x1b[0m')
 })
 
-test('an output pty with a filter writes nothing more when the command set the states back', { skip: process.platform !== 'darwin' }, async () => {
+test('an output pty with a filter writes nothing more when the command set the states back', { skip: noPty }, async () => {
   const filter = new TermFilter()
   const { stdout, relay, child } = runOutput("printf '\\033[?25l\\033[31mb\\033[m\\033[?25h'", { filter })
   relay.start()
@@ -444,7 +445,7 @@ test('an output pty with a filter writes nothing more when the command set the s
   assert.equal(stdout.text(), '\x1b[?25l\x1b[31mb\x1b[m\x1b[?25h')
 })
 
-test('an output pty with a filter waits for a write in flight before setting back, and its failure counts', { skip: process.platform !== 'darwin' }, async () => {
+test('an output pty with a filter waits for a write in flight before setting back, and its failure counts', { skip: noPty }, async () => {
   const filter = new TermFilter()
   // The write of the output fails, after a while; what sets the color back is in it.
   const { stdout, relay, child } = runOutput("printf '\\033[31mb\\033[0m'; sleep 5", { filter, delay: 300 })
@@ -458,7 +459,7 @@ test('an output pty with a filter waits for a write in flight before setting bac
   assert.equal(stdout.text(), ALL_BACK)
 })
 
-test('an output pty with a filter sets everything back after a failed write, once writing works again', { skip: process.platform !== 'darwin' }, async () => {
+test('an output pty with a filter sets everything back after a failed write, once writing works again', { skip: noPty }, async () => {
   const filter = new TermFilter()
   const { stdout, relay, child } = runOutput("printf '\\033[31ma'; sleep 0.3; printf 'b\\033[0m'; sleep 0.3; printf 'c'", { filter })
   relay.start()
@@ -472,7 +473,7 @@ test('an output pty with a filter sets everything back after a failed write, onc
   assert.equal(stdout.text(), `\x1b[31mac${ALL_BACK}`)
 })
 
-test('an output pty with a filter ends a link before setting the states back', { skip: process.platform !== 'darwin' }, async () => {
+test('an output pty with a filter ends a link before setting the states back', { skip: noPty }, async () => {
   const filter = new TermFilter()
   const { stdout, relay, child } = runOutput("printf '\\033]8;;https://example.com/\\033\\\\\\033[31mlink'", { filter })
   relay.start()
@@ -482,7 +483,7 @@ test('an output pty with a filter ends a link before setting the states back', {
   assert.equal(stdout.text(), '\x1b]8;;https://example.com/\x1b\\\x1b[31mlink\x1b]8;;\x1b\\\x1b[0m')
 })
 
-test('an output pty with a filter tells when setting the states back fails', { skip: process.platform !== 'darwin' }, async () => {
+test('an output pty with a filter tells when setting the states back fails', { skip: noPty }, async () => {
   const filter = new TermFilter()
   const { stdout, relay, child } = runOutput("printf '\\033[?25l'", { filter })
   relay.start()
@@ -493,7 +494,7 @@ test('an output pty with a filter tells when setting the states back fails', { s
   assert.deepEqual(await relay.close(), { restored: ['cursor'], error: err })
 })
 
-test('an output pty without a filter adds nothing and does not wait for a write in flight', { skip: process.platform !== 'darwin' }, async () => {
+test('an output pty without a filter adds nothing and does not wait for a write in flight', { skip: noPty }, async () => {
   const { stdout, relay, child } = runOutput("printf '\\033[31mb'; sleep 5", { delay: Infinity })
   relay.start()
   await until(() => stdout.writes === 1)
@@ -502,7 +503,7 @@ test('an output pty without a filter adds nothing and does not wait for a write 
   assert.equal(stdout.text(), '\x1b[31mb')
 })
 
-test('terminalGone is true only once the other side of the terminal is closed', { skip: process.platform !== 'darwin' }, async () => {
+test('terminalGone is true only once the other side of the terminal is closed', { skip: noPty }, async () => {
   const native = loadNative(nativePath(srcDir))
   const pty = openPty(native, { cols: 80, rows: 24 })
   try {
@@ -520,7 +521,7 @@ test('terminalGone is true only once the other side of the terminal is closed', 
   }
 })
 
-test('terminalGone is true once the shell that had the terminal exits and the terminal is revoked', { skip: process.platform !== 'darwin', timeout: 20000 }, async () => {
+test('terminalGone is true once the shell that had the terminal exits and the terminal is revoked', { skip: noPty, timeout: 20000 }, async () => {
   const d = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || '/tmp'), 'revoke-'))
   try {
     const out = path.join(d, 'out.json')
@@ -545,7 +546,7 @@ fs.renameSync(process.argv[2] + '.tmp', process.argv[2])
     // (sleep): on its end script sends EOF to the terminal, and Bun's 'pipe'
     // is a socket, which script refuses.
     const sh = `set -m; (exec ${JSON.stringify(process.execPath)} ${JSON.stringify(probe)} ${JSON.stringify(out)} &); sleep 1.5`
-    const outer = spawn('/bin/sh', ['-c', 'sleep 30 | exec /usr/bin/script -q /dev/null /bin/bash -c "$0"', sh], { stdio: 'ignore', detached: true })
+    const outer = spawn('/bin/sh', ['-c', process.platform === 'linux' ? 'sleep 30 | exec /usr/bin/script -q -c "$0" /dev/null' : 'sleep 30 | exec /usr/bin/script -q /dev/null /bin/bash -c "$0"', sh], { stdio: 'ignore', detached: true })
     try {
       await until(() => fs.existsSync(out), 10000)
     } finally {
@@ -581,7 +582,7 @@ async function until(cond, ms = 3000) {
   }
 }
 
-test('the relay calls onTerminalLost when its input ends, and for failed writes at most once in recheckMs', { skip: process.platform !== 'darwin' }, async () => {
+test('the relay calls onTerminalLost when its input ends, and for failed writes at most once in recheckMs', { skip: noPty }, async () => {
   const native = loadNative(nativePath(srcDir))
   const pty = openPty(native, { cols: 90, rows: 25 })
   const stdin = new FakeInput()
@@ -627,7 +628,7 @@ test('the relay calls onTerminalLost when its input ends, and for failed writes 
   }
 })
 
-test('after failed writes, the output is written again once writing works', { skip: process.platform !== 'darwin' }, async () => {
+test('after failed writes, the output is written again once writing works', { skip: noPty }, async () => {
   const native = loadNative(nativePath(srcDir))
   const pty = openPty(native, { cols: 90, rows: 25, mode: 'w' })
   const stdout = new FakeOutput()
@@ -657,7 +658,7 @@ test('after failed writes, the output is written again once writing works', { sk
   }
 })
 
-test('the relay goes on reading when a write throws', { skip: process.platform !== 'darwin' }, async () => {
+test('the relay goes on reading when a write throws', { skip: noPty }, async () => {
   const native = loadNative(nativePath(srcDir))
   const pty = openPty(native, { cols: 90, rows: 25, mode: 'w' })
   const stdout = new FakeOutput()

@@ -11,6 +11,11 @@ die() {
 mode=$1
 shift
 
+os=$(/usr/bin/uname -s)
+if [ "$os" = Linux ] && [ "$(/usr/bin/id -u)" = 0 ]; then
+  die "do not run it as root"
+fi
+
 state="$HOME/.local/state/local-sandbox"
 share="$HOME/.local/share/local-sandbox"
 self=$(/bin/realpath "${BASH_SOURCE[0]}") || die "cannot resolve the script path"
@@ -27,7 +32,7 @@ esac
 
 # 2. Its files must be its own, not links out of it. Without the jar, srt
 # would look for npm outside the sandbox.
-if [ "$(/usr/bin/uname -s)" = Linux ]; then
+if [ "$os" = Linux ]; then
   files=(libexec/apply-seccomp libexec/inner-session libexec/outer-session libexec/socat-session)
 else
   files=(lib/reaper.pl libexec/pty-session)

@@ -1,15 +1,23 @@
 #!/bin/bash
 # Start real sandboxes from a release archive, with a throwaway HOME and no
-# real credential (macOS arm64; it needs the network).
+# real credential (macOS arm64, Linux x64 and arm64; it needs the network). On
+# Linux it needs what README lists under "Linux", and expect and python3.
 #
 #   scripts/smoke-test.sh [<archive>]
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-archive=$(/bin/realpath "${1:-dist/local-sandbox_darwin_arm64.tar.gz}")
+os=$(uname -s)
+case $os-$(uname -m) in
+Darwin-*) name=darwin_arm64 ;;
+Linux-x86_64) name=linux_amd64 ;;
+*) name=linux_arm64 ;;
+esac
+archive=$(/bin/realpath "${1:-dist/local-sandbox_$name.tar.gz}")
 version_want=$(tar -xOzf "$archive" local-sandbox/VERSION)
 
 # Short: the signing socket is under HOME, and its path is limited to 104 bytes.
-tmp=$(mktemp -d "${SMOKE_TMPDIR:-/private/tmp}/sbx.XXXXXX")
+if [ "$os" = Linux ]; then tmp_parent=/tmp; else tmp_parent=/private/tmp; fi
+tmp=$(mktemp -d "${SMOKE_TMPDIR:-$tmp_parent}/sbx.XXXXXX")
 tmp=$(cd "$tmp" && pwd -P)
 left=
 cleanup() {
@@ -87,10 +95,11 @@ for _ in $(seq 100); do
   grep -q 'sleep 120' <<<"$ps_out" && break
   sleep 0.2
 done
-left=$(awk '/sleep 120/ { print $1; exit }' <<<"$ps_out")
+left=$(awk '/sleep 120$/ { print $1; exit }' <<<"$ps_out")
 line=$(grep 'sleep 120' <<<"$ps_out" || true)
+if [ "$os" = Linux ]; then found_by=tree; else found_by=marker; fi
 case $line in
-*marker*"$version_want (current)"*) echo "ok   sbx-ps" ;;
+*"$found_by"*"$version_want (current)"*) echo "ok   sbx-ps" ;;
 *) echo "FAIL sbx-ps: [$ps_out]"; failed=1 ;;
 esac
 : >"$tmp/go"
@@ -156,8 +165,9 @@ stty rows 33 columns 101 < $term
 send "PS1='outer> '; before=\$(stty -g)\r"
 expect "outer> "
 send "$env(SBX) /bin/bash --norc --noprofile -c 'echo tty=\$(tty); echo size=\$(stty size); read x; echo got:\$x; read -rsn1 k; echo key:\$k; trap \"echo winch=\\\$(stty size)\" WINCH; trap \"echo int; exit 7\" INT; echo ready; while :; do sleep 0.2; done'\r"
-want "pty: starts" {tty=(/dev/ttys[0-9]+)[\r\n]}
-if {$expect_out(1,string) eq $term} { puts "\nRESULT FAIL pty: the user's terminal is in the sandbox"; exit 1 }
+want "pty: starts" {tty=(/dev/(ttys[0-9]+|pts/[0-9]+|console))[\r\n]}
+# On Linux the sandbox has terminals of its own, with names of their own.
+if {$expect_out(1,string) eq $term && $tcl_platform(os) ne "Linux"} { puts "\nRESULT FAIL pty: the user's terminal is in the sandbox"; exit 1 }
 want "pty: window size" {size=33 101[\r\n]}
 send "hello\r"
 want "pty: keys and output" {got:hello[\r\n]}
@@ -216,6 +226,11 @@ grep '^RESULT' <<<"$pty_out" | sed 's/^RESULT //' || true
 if [ "$(grep -c '^RESULT ok' <<<"$pty_out")" != 19 ]; then
   echo "FAIL interactive: [$pty_out]"
   failed=1
+fi
+
+if [ "$os" = Linux ]; then
+  # shellcheck source=scripts/smoke-test-linux.sh
+  source scripts/smoke-test-linux.sh
 fi
 
 # Refuses places the sandbox can write, in both directions.

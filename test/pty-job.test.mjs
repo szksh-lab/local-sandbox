@@ -32,7 +32,7 @@ class FakeRelay {
   }
 }
 
-function setup({ foreground = true, drainMs = 0, onStopSelf } = {}) {
+function setup({ foreground = true, drainMs = 0, onStopSelf, send: toCommand } = {}) {
   const relay = new FakeRelay()
   relay.drainMs = drainMs
   const state = { foreground }
@@ -45,6 +45,7 @@ function setup({ foreground = true, drainMs = 0, onStopSelf } = {}) {
     relay,
     isForeground: () => state.foreground,
     kill: (pid, sig) => kills.push([pid, sig]),
+    send: toCommand,
     stopSelf: () => {
       stops++
       onStopSelf?.(state)
@@ -357,6 +358,33 @@ test('killAll ends the command group and the pty-session group', async () => {
     [-607, 'SIGKILL'],
     [-500, 'SIGKILL'],
   ])
+  events.end()
+  await closed
+})
+
+// Linux: the command is in a PID namespace, and inner-session signals it.
+test('with send, signals are sent to it once the command started, and no pid is taken', async () => {
+  const sent = []
+  const { kills, job, send, events, closed } = setup({ send: (sig) => sent.push(sig) })
+  job.signal('SIGTERM')
+  send('pid 1')
+  await sleep(10)
+  assert.equal(job.started, false)
+  assert.deepEqual(sent, [])
+  send('started')
+  await sleep(10)
+  assert.equal(job.started, true)
+  assert.deepEqual(sent, ['SIGTERM', 'SIGCONT'])
+  assert.deepEqual(kills, [])
+  events.end()
+  await closed
+})
+
+test('without send, started is not believed', async () => {
+  const { job, send, events, closed } = setup()
+  send('started')
+  await sleep(10)
+  assert.equal(job.started, false)
   events.end()
   await closed
 })

@@ -111,3 +111,15 @@ test('a large paste is relayed to a program that reads it late', { skip: process
   assert.match(stdout.text(), /300000/)
   assert.ok(ticks > 5)
 })
+
+test('the terminal leaves raw mode when the command lets the pty go but keeps running', { skip: process.platform !== 'darwin' }, async () => {
+  const { stdin, relay, child } = run('exec </dev/null >/dev/null 2>&1; sleep 1')
+  relay.start()
+  await relay.waitEnd(1000)
+  // The pty ended while the command still runs.
+  assert.equal(child.exitCode, null)
+  assert.deepEqual(stdin.raw, [true, false])
+  await new Promise((resolve) => child.on('exit', resolve))
+  await relay.close()
+  assert.deepEqual(stdin.raw, [true, false])
+})

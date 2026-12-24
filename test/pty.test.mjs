@@ -389,7 +389,7 @@ test('an output pty with a filter writes only what the filter passes', { skip: p
   assert.deepEqual(filter.stats(), { count: 2, samples: ['\\x1B[6n', '\\x1B]0;title\\x0A'] })
 })
 
-test('an output pty with a filter ends a link the command left open, once', { skip: process.platform !== 'darwin' }, async () => {
+test('an output pty with a filter ends a link the command left open, once, with the output', { skip: process.platform !== 'darwin' }, async () => {
   const filter = new TermFilter()
   const { stdout, relay, child } = runOutput("printf 'a\\033]8;;https://example.com/\\033\\\\link'", { filter })
   relay.start()
@@ -402,11 +402,14 @@ test('an output pty with a filter ends a link the command left open, once', { sk
   assert.equal(stdout.text(), 'a\x1b]8;;https://example.com/\x1b\\link\x1b]8;;\x1b\\')
 })
 
-test('an output pty with a filter ends a link left open when it is closed while the command runs', { skip: process.platform !== 'darwin' }, async () => {
+test('an output pty with a filter ends a link left open while the command runs, and not again when closed', { skip: process.platform !== 'darwin' }, async () => {
   const filter = new TermFilter()
   const { stdout, relay, child } = runOutput("printf '\\033]8;;https://example.com/\\033\\\\link'; sleep 5", { filter })
   relay.start()
   while (!stdout.text().includes('link')) await new Promise((resolve) => setTimeout(resolve, 10))
+  // Ended with the output, while the command still runs (beside the outer
+  // shell, or stopped with Ctrl-Z).
+  assert.equal(stdout.text(), '\x1b]8;;https://example.com/\x1b\\link\x1b]8;;\x1b\\')
   // The launcher closes while a process still holds the output pty.
   await relay.close()
   await new Promise((resolve) => setImmediate(resolve))

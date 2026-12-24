@@ -223,13 +223,15 @@ test('stats escapes everything but printable ASCII, and the backslash', () => {
 const ST = `${E}\\`
 const open = (params, uri) => `${E}]8;${params};${uri}${ST}`
 const CLOSE = `${E}]8;;${ST}`
+// A link left open at the end of a chunk is ended there.
+const passOpen = (s) => assert.equal(run(s).out, s + CLOSE, JSON.stringify(s))
 
 test('an http or https OSC 8 passes, with ST at the end', () => {
   pass(`a${open('', 'https://example.com/a?b=c;d#e')}link${CLOSE}b`)
-  pass(open('', 'http://x'))
+  passOpen(open('', 'http://x'))
   // The scheme in any case.
-  pass(open('', 'HTTPS://example.com/'))
-  pass(open('', 'Http://example.com/'))
+  passOpen(open('', 'HTTPS://example.com/'))
+  passOpen(open('', 'Http://example.com/'))
   // Ended with BEL: written with ST.
   assert.equal(run(`${E}]8;;https://x\x07l${E}]8;;\x07`).out, `${open('', 'https://x')}l${CLOSE}`)
   const { f } = run(`${open('', 'https://x')}l${CLOSE}`)
@@ -241,12 +243,12 @@ test('the end of a link passes without its params', () => {
 })
 
 test('only the first id parameter is kept', () => {
-  assert.equal(run(open('id=a:foo=1:id=b', 'https://x')).out, open('id=a', 'https://x'))
-  assert.equal(run(open('foo=1:id=a', 'https://x')).out, open('id=a', 'https://x'))
-  assert.equal(run(open('foo=1', 'https://x')).out, open('', 'https://x'))
+  assert.equal(run(open('id=a:foo=1:id=b', 'https://x')).out, open('id=a', 'https://x') + CLOSE)
+  assert.equal(run(open('foo=1:id=a', 'https://x')).out, open('id=a', 'https://x') + CLOSE)
+  assert.equal(run(open('foo=1', 'https://x')).out, open('', 'https://x') + CLOSE)
   // An empty id is not kept.
-  assert.equal(run(open('id=:id=b', 'https://x')).out, open('id=b', 'https://x'))
-  assert.equal(run(open('id', 'https://x')).out, open('', 'https://x'))
+  assert.equal(run(open('id=:id=b', 'https://x')).out, open('id=b', 'https://x') + CLOSE)
+  assert.equal(run(open('id', 'https://x')).out, open('', 'https://x') + CLOSE)
 })
 
 test('other schemes and malformed OSC 8 are removed', () => {
@@ -273,7 +275,7 @@ test('an OSC 8 with a byte other than printable ASCII but space is removed up to
   // Removed up to BEL too.
   drop(`${E}]8;;https://x/ y\x07`, 'rest')
   // Percent-encoded passes.
-  pass(open('', 'https://x/%E6%97%A5'))
+  passOpen(open('', 'https://x/%E6%97%A5'))
   const { f } = run(open('', 'https://x/ y'))
   assert.equal(f.stats().count, 1)
 })
@@ -281,7 +283,7 @@ test('an OSC 8 with a byte other than printable ASCII but space is removed up to
 test('the params up to 256 bytes and the URI up to 2083 bytes pass', () => {
   const id = `id=${'a'.repeat(253)}`
   const uri = `https://${'a'.repeat(2083 - 8)}`
-  pass(open(id, uri))
+  passOpen(open(id, uri))
   drop(open(`${id}a`, 'https://x'), 'rest')
   drop(open('', `${uri}a`), 'rest')
   // Removed byte by byte: a huge one is removed whole, up to its end.
@@ -296,7 +298,7 @@ test('CAN, SUB and ESC end an OSC 8, which is removed', () => {
   drop(`${E}]8\x18`, 'rest')
   // An ESC but ESC \ starts a new sequence.
   assert.equal(run(`${E}]8;;https://x${E}[31mred`).out, `${E}[31mred`)
-  assert.equal(run(`${E}]8;;https://x${E}]8;;https://y${ST}`).out, open('', 'https://y'))
+  assert.equal(run(`${E}]8;;https://x${E}]8;;https://y${ST}`).out, open('', 'https://y') + CLOSE)
   assert.equal(run(`${E}]8${E}[31m`).out, `${E}[31m`)
   const { f } = run(`${E}]8;;https://x${E}[31m`)
   assert.deepEqual(f.stats(), { count: 1, samples: ['\\x1B]8;;https://x\\x1B'] })
@@ -308,36 +310,33 @@ test('an OSC 8 split between chunks is judged with the rest', () => {
   const out = []
   for (const c of Buffer.from(s, 'latin1')) out.push(f.push(Buffer.from([c])))
   f.end()
-  assert.equal(Buffer.concat(out).toString('latin1'), s)
+  // Each chunk written while the link is open ends it, and the next starts
+  // it again.
+  const o = open('id=1', 'https://example.com/')
+  const link = Array.from('link', (c) => `${o}${c}${CLOSE}`).join('')
+  assert.equal(Buffer.concat(out).toString('latin1'), `a${o}${CLOSE}${link}${CLOSE}b`)
   // Nothing of it is written before it is judged.
   const g = new TermFilter()
   assert.equal(g.push(Buffer.from(`a${E}]8;;https://x`, 'latin1')).toString('latin1'), 'a')
   assert.equal(g.push(Buffer.from(`${E}`, 'latin1')).length, 0)
-  assert.equal(g.push(Buffer.from('\\', 'latin1')).toString('latin1'), open('', 'https://x'))
+  assert.equal(g.push(Buffer.from('\\', 'latin1')).toString('latin1'), open('', 'https://x') + CLOSE)
   // A long OSC 8 held back and ended with BEL in a small chunk.
   const uri = `https://${'a'.repeat(2083 - 8)}`
   const h = new TermFilter()
   assert.equal(h.push(Buffer.from(`${E}]8;id=${'b'.repeat(253)};${uri}`, 'latin1')).length, 0)
-  assert.equal(h.push(Buffer.from('\x07', 'latin1')).toString('latin1'), open(`id=${'b'.repeat(253)}`, uri))
+  assert.equal(h.push(Buffer.from('\x07', 'latin1')).toString('latin1'), open(`id=${'b'.repeat(253)}`, uri) + CLOSE)
 })
 
-test('end() ends a link left open, once, and removes an OSC 8 not ended', () => {
+test('end() writes nothing after the output, and removes an OSC 8 not ended', () => {
   const f = new TermFilter()
-  assert.equal(f.push(Buffer.from(`${open('', 'https://x')}link`, 'latin1')).toString('latin1'), `${open('', 'https://x')}link`)
-  assert.equal(f.end().toString('latin1'), CLOSE)
+  assert.equal(f.push(Buffer.from(`${open('', 'https://x')}link`, 'latin1')).toString('latin1'), `${open('', 'https://x')}link${CLOSE}`)
   assert.equal(f.end().length, 0)
-  // Ended by the command: nothing to write.
-  const g = new TermFilter()
-  g.push(Buffer.from(`${open('', 'https://x')}l${CLOSE}`, 'latin1'))
-  assert.equal(g.end().length, 0)
-  // A removed link does not open one.
-  const h = new TermFilter()
-  h.push(Buffer.from(open('', 'file:///x'), 'latin1'))
-  assert.equal(h.end().length, 0)
-  // An OSC 8 not ended is removed; the link opened before it is ended.
+  assert.equal(f.end().length, 0)
+  // An OSC 8 not ended is removed; the link opened before it was ended with
+  // the chunk.
   const k = new TermFilter()
-  assert.equal(k.push(Buffer.from(`${open('', 'https://x')}l${E}]8;;https://y`, 'latin1')).toString('latin1'), `${open('', 'https://x')}l`)
-  assert.equal(k.end().toString('latin1'), CLOSE)
+  assert.equal(k.push(Buffer.from(`${open('', 'https://x')}l${E}]8;;https://y`, 'latin1')).toString('latin1'), `${open('', 'https://x')}l${CLOSE}`)
+  assert.equal(k.end().length, 0)
   assert.equal(k.stats().count, 1)
   for (const rest of [`${E}]`, `${E}]8`, `${E}]8;`, `${E}]8;;https://y${E}`]) {
     const m = new TermFilter()
@@ -345,4 +344,51 @@ test('end() ends a link left open, once, and removes an OSC 8 not ended', () => 
     assert.equal(m.end().length, 0)
     assert.equal(m.stats().count, 1, JSON.stringify(rest))
   }
+})
+
+test('a link left open is ended with each chunk and started again before the next output', () => {
+  const o = open('id=1', 'https://x')
+  const f = new TermFilter()
+  const push = (c) => f.push(Buffer.from(c, 'latin1')).toString('latin1')
+  assert.equal(push(`a${o}b`), `a${o}b${CLOSE}`)
+  assert.equal(push('c'), `${o}c${CLOSE}`)
+  // Ended by the command in the chunk: nothing added.
+  assert.equal(push(`d${CLOSE}e`), `${o}d${CLOSE}e`)
+  assert.equal(push('f'), 'f')
+  // Started again with the normal form of a link ended with BEL.
+  assert.equal(push(`${E}]8;foo=1:id=2;https://y\x07g`), `${open('id=2', 'https://y')}g${CLOSE}`)
+  assert.equal(push('h'), `${open('id=2', 'https://y')}h${CLOSE}`)
+})
+
+test('a link left open is not started again before an OSC 8', () => {
+  const o = open('', 'https://x')
+  const f = new TermFilter()
+  const push = (c) => f.push(Buffer.from(c, 'latin1')).toString('latin1')
+  assert.equal(push(`${o}a`), `${o}a${CLOSE}`)
+  // The end of the link first.
+  assert.equal(push(`${CLOSE}b`), `${CLOSE}b`)
+  assert.equal(push(`${o}a`), `${o}a${CLOSE}`)
+  // Another link first.
+  assert.equal(push(`${open('', 'https://y')}c`), `${open('', 'https://y')}c${CLOSE}`)
+  assert.equal(push('d'), `${open('', 'https://y')}d${CLOSE}`)
+  // A removed OSC 8 first: the link is started again before what is written.
+  assert.equal(push(`${open('', 'file:///z')}e`), `${open('', 'https://y')}e${CLOSE}`)
+})
+
+test('a chunk writing nothing adds nothing, and the link is started again later', () => {
+  const o = open('', 'https://x')
+  const f = new TermFilter()
+  const push = (c) => f.push(Buffer.from(c, 'latin1')).toString('latin1')
+  assert.equal(push(`${o}a`), `${o}a${CLOSE}`)
+  // All removed.
+  assert.equal(push(`${E}]0;title${ST}\x05`), '')
+  // Held back: a CSI and a UTF-8 character split between chunks.
+  assert.equal(push(`${E}[3`), '')
+  assert.equal(push('1m\xe6'), `${o}${E}[31m${CLOSE}`)
+  assert.equal(push('\x97'), '')
+  assert.equal(push('\xa5'), `${o}\xe6\x97\xa5${CLOSE}`)
+  // The end of the link split between chunks: nothing until it is judged.
+  assert.equal(push(`${E}]8;`), '')
+  assert.equal(push(`;${ST}b`), `${CLOSE}b`)
+  assert.equal(f.end().length, 0)
 })

@@ -130,11 +130,33 @@ test('elements of env, claudeEnv, allowedDomains, denyRead and claudeJsonKeys mu
     'env: {} must be a string',
     'env cannot have BASH_ENV: they change how bash runs outside the sandbox',
   ])
-  // An empty string is a string: env still refuses it as a name, the others accept it.
-  assert.deepEqual(staticErrors({ env: [''] }), ['env cannot have : they change how bash runs outside the sandbox'])
-  assert.deepEqual(staticErrors({ denyRead: [''] }), [])
   assert.deepEqual(staticErrors({ env: 'HOME' }), ['env must be an array of strings'])
   assert.deepEqual(staticErrors({}), [])
+})
+
+test('elements of env, claudeEnv, allowedDomains, denyRead and claudeJsonKeys must not be empty', () => {
+  for (const key of ['env', 'claudeEnv', 'allowedDomains', 'denyRead', 'claudeJsonKeys']) {
+    assert.deepEqual(staticErrors({ [key]: [''] }), [`${key}: "" must be a non-empty string`], key)
+  }
+  // One line per empty element, in order with the type errors.
+  assert.deepEqual(staticErrors({ denyRead: ['', '~/.aws', null, ''] }), [
+    'denyRead: "" must be a non-empty string',
+    'denyRead: null must be a string',
+    'denyRead: "" must be a non-empty string',
+  ])
+  // An empty name is not also reported as a name that changes bash.
+  assert.deepEqual(staticErrors({ env: ['', 'BASH_ENV'] }), [
+    'env: "" must be a non-empty string',
+    'env cannot have BASH_ENV: they change how bash runs outside the sandbox',
+  ])
+  // Only the empty string: a string of spaces is not checked here.
+  assert.deepEqual(staticErrors({ denyRead: [' '], allowedDomains: [' '] }), [])
+})
+
+test('an empty element in the user config fails with a config error', () => {
+  const home = tmpHome()
+  writeUser(home, { denyRead: [''] })
+  assert.throws(() => loadConfig({ srcDir, home, env: {} }), /invalid config:[\s\S]*denyRead: "" must be a non-empty string/)
 })
 
 test('non-string elements in the user config fail with a config error', () => {

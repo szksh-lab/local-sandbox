@@ -8,17 +8,16 @@ concurrency:
 jobs:
   status-check:
     runs-on: ubuntu-26.04
-    # Not only failure and cancelled: this job was skipped (which passes) when
-    # no runner took the build.
-    if: always() && needs.build.result != 'success'
+    # Not only failure and cancelled: if this job is skipped, it passes.
+    if: always() && needs.test.result != 'success'
     timeout-minutes: 10
     permissions: {}
     needs:
-      - build
+      - test
     steps:
       - run: exit 1
 
-  build:
-    uses: ./.github/workflows/wc_build.yaml
+  test:
+    uses: ./.github/workflows/wc_test.yaml
     permissions:
       contents: read

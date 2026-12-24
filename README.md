@@ -64,10 +64,10 @@ See "Remaining risks" for details.
 - New terminals (pty) cannot be opened inside the sandbox (`script`, expect, tests using node-pty and so on fail)
 - The sandbox works in its own place for clones and worktrees (the sandbox's repos, `~/.local/share/local-sandbox/repos/github.com/`). It cannot write the outside repos (`~/repos/src/github.com/` and so on). Git outside never reads files the sandbox wrote and never runs in the sandbox's repos (see "The sandbox's repos" below)
 - Processes started in the sandbox may survive `sclaude` / `sbx` (ones detached with `setsid` or out of the command's process group). They have no network, and keep the profile of the version that started them. They cannot use any terminal once `sclaude` / `sbx` has exited. List them with `sbx-ps` (see "Processes in the sandbox" below)
-- The sandbox can write only the sandbox's repos, its own directories, and the files you allow with `extraWrite`
+- The sandbox can write only the sandbox's repos, its own directories, and the files you allow with `extraWrite`. Where this README says "a place the sandbox can write", it means `~/.local/share/local-sandbox/`, `/tmp/claude` (`/private/tmp/claude`), `~/.claude/debug`, `~/.npm/_logs`, and every `extraWrite` `dir` (as a whole). srt lets the sandbox write `~/.claude/debug` and `~/.npm/_logs` unless `denyRead` covers them (the default `denyRead` does, and `claudeReadable` can open `~/.claude/debug` again); they are counted whether or not the sandbox can write them now
 - Commit signing is delegated to the launcher, which signs with your current gpg key. The key never enters the sandbox. At start the launcher reads `user.signingkey` and gpg from your git config as git reads it outside a repository, with `/usr/bin/git`: the system config, `$XDG_CONFIG_HOME/git/config`, `~/.gitconfig` (or `GIT_CONFIG_GLOBAL`), and their `include.path`. `includeIf "gitdir:..."` and `"onbranch:..."` do not match there, so a key chosen per repository or branch is not used, and `includeIf "hasconfig:..."` sees only the `remote.*.url` of that config. `GIT_CONFIG` is ignored, as `git commit` ignores it
 - If the way to any file this reads goes through a place the sandbox can write (as for `command` of values: every step of the path and of each symlink's target), signing is refused whatever the file holds (git may open a file more than once). This covers the start files above, `GIT_CONFIG_SYSTEM`, and the target of every `include.path` and `includeIf.*.path`, matched or not; a missing one is fine unless the way to it goes through such a place. Includes with `~user/` or `%(prefix)/` are refused. An extraWrite `dir` counts as a whole. If reading the config fails or takes more than 30 seconds, signing fails with the reason
-- gpg (the last of `gpg.program` and `gpg.openpgp.program`, as git decides it; default `gpg`) is found and checked on every signing like `command` of values: a name is found in PATH without the directories the way to which goes through a place the sandbox can write, and the way to the file must not go through such a place. gpg runs with that PATH. If the last value is empty or one of the keys has no value (git cannot sign then either), the check fails, or gpg cannot start (it is not executable, for one), is killed by a signal, or prints too much, signing fails with the reason (also in the launcher log). If gpg ends without reading the whole commit (no secret key, for one), signing fails with gpg's own message and the launcher keeps running
+- gpg (the last of `gpg.program` and `gpg.openpgp.program`, as git decides it; default `gpg`) is found and checked on every signing like `command` of values: a name is found in PATH without the directories skipped for `command` of values, and the way to the file must not go through a place the sandbox can write. gpg runs with that PATH. If the last value is empty or one of the keys has no value (git cannot sign then either), the check fails, or gpg cannot start (it is not executable, for one), is killed by a signal, or prints too much, signing fails with the reason (also in the launcher log). If gpg ends without reading the whole commit (no secret key, for one), signing fails with gpg's own message and the launcher keeps running
 
 ## Usage
 
@@ -263,7 +263,7 @@ The launcher handles your credentials outside the sandbox, so verify the archive
 
 - `gh attestation verify` checks that the release workflow of this repository built the archive from `main`. Do not leave out `--source-ref`: code in a sandbox can push tags and branches, but not `main`. `sclaude` and `sbx` do not verify anything when they start
 - Keep the files of the archive together. `bin/sclaude` alone does not work
-- Any place works if the sandbox cannot write it. `sclaude` and `sbx` refuse to start if the directory overlaps `~/.local/share/local-sandbox/`, `/tmp/claude` or a `dir` of `extraWrite` (either one in the other), or if a file is missing or is a link out of the directory. They also refuse if it overlaps a place an `extraWrite` entry of an earlier start let the sandbox write (see `extraWrite` in "Configuration"): it is such a place or below one, it contains the entry's `dir`, or it contains such a place (`~/notes/ls` with `~/notes` and `*/*`). This is checked at start and again in the lock, as the launcher reads the files of the directory after it
+- Any place works if the sandbox cannot write it. `sclaude` and `sbx` refuse to start if the directory overlaps a place the sandbox can write (`~/.local/share/local-sandbox/`, `/tmp/claude`, `~/.claude/debug`, `~/.npm/_logs` or a `dir` of `extraWrite`; either one in the other), or if a file is missing or is a link out of the directory. They also refuse if it overlaps a place an `extraWrite` entry of an earlier start let the sandbox write (see `extraWrite` in "Configuration"): it is such a place or below one, it contains the entry's `dir`, or it contains such a place (`~/notes/ls` with `~/notes` and `*/*`). This is checked at start and again in the lock, as the launcher reads the files of the directory after it
 - The executable is not signed with an Apple Developer ID, so macOS may block an archive downloaded with a browser. Use `gh` as above
 
 ### Update
@@ -281,9 +281,23 @@ Older versions were installed from a clone with `sbx-approve`, which is gone. Yo
 
 If the `dir` of an `extraWrite` entry contains the install directory, change one of them.
 
+### Test (maintainers)
+
+The CI of pull requests runs on Linux, because GitHub's macOS runners are often not available. It runs only the unit tests that need no macOS: it does not build the archive or start a sandbox, and it does not check that you did. Run everything on a Mac with Apple silicon before you merge a pull request, except one that changes only documents. Merge the latest `main` into its branch first:
+
+```sh
+bun install --frozen-lockfile --ignore-scripts
+bun test
+scripts/build.sh
+scripts/smoke-test.sh
+```
+
+- Run them outside the sandbox: a sandbox cannot start another. The code of the pull request then runs with your permissions, so read the diff first. If you do not trust the author, run them only after you have found nothing harmful in it
+- Renovate merges its updates without this, those of srt and Bun too. So run the same on the head of `main` before you release
+
 ### Release (maintainers)
 
-Push a tag on the head of `main`, then run the `release` workflow on `main`:
+Test the head of `main` on a Mac (see "Test"). Push a tag on it, then run the `release` workflow on `main`:
 
 ```sh
 git fetch origin main
@@ -292,18 +306,9 @@ git push origin v0.1.0
 gh workflow run release.yaml --ref main -f version=v0.1.0
 ```
 
-It fails if the tag is not of the head of `main`. It tests, builds, attests and publishes a prerelease. Pushing a tag alone releases nothing.
+It fails if the tag is not of the head of `main`. It tests, builds, attests and publishes a prerelease. It runs on a macOS runner: if none takes the job, re-run the failed job. Pushing a tag alone releases nothing.
 
 Users trust what is built from `main`, so check what was merged before you release. The proxy refuses pushes to `main` and merges through REST from the sandbox, but not merges through GraphQL (see "Remaining risks"): unless `main` requires an approval, code in a sandbox with a token for this repository can merge a pull request.
-
-To build and test locally:
-
-```sh
-bun install --frozen-lockfile --ignore-scripts
-bun test
-scripts/build.sh
-scripts/smoke-test.sh
-```
 
 ### Dependency alerts (maintainers)
 
@@ -371,7 +376,7 @@ Arrays in your file are appended to the defaults (you cannot remove a default en
 | `github` | replaced | `orgs`: organizations you can push to and whose tokens are used (the first is the default; narrow with `SBX_ORGS`). `token`: the value command printing the token of `{org}`. Without organizations, GitHub is read without a token and nothing is written (see "Credentials") |
 | `inject` | appended | Headers to add to requests to other APIs (see "Credentials") |
 | `caCerts` | appended | CA certificates to trust: `{"path": "..."}` or `{"command": [...]}` printing PEM. Used by the proxy and in the sandbox. Elements that fail are skipped, and so are duplicates and certificates among the standard roots. A `path` whose way goes through a place the sandbox can write (as for `command` of values) stops the launcher |
-| `claudePath` | replaced | The `claude` to run in the sandbox (default: `claude` in PATH). The way to it must not go through a place the sandbox can write, as for `command` of values. It is checked at start, and again with the record of earlier starts read in the lock |
+| `claudePath` | replaced | The `claude` to run in the sandbox (default: `claude` in PATH, found as a name of `command` of values). The way to it must not go through a place the sandbox can write, as for `command` of values. It is checked at start, and again with the record of earlier starts read in the lock |
 | `allowedDomains` | appended | Destinations allowed to connect to (non-empty strings) |
 | `writeAllow` | appended | (host, path) pairs where methods other than GET and HEAD are allowed, besides GitHub and `inject`. With `keepAuthorization`, the sandbox's `Authorization` is kept (for HTTP MCP servers authenticated with OAuth) |
 | `denyRead` | appended | Paths that cannot be read from inside the sandbox (non-empty strings) |
@@ -392,13 +397,14 @@ Every credential is a *value command*: a command run outside the sandbox that pr
 
 | key | meaning |
 |-----|---------|
-| `command` | The command and its arguments (no shell). The first is a name, found in PATH without the directories the way to which goes through a place the sandbox can write, or an absolute path (`~/` is expanded). The way to the file must not go through a place the sandbox can write: every step of the path, and of the target of each symlink on the way (with `..` taken as the OS does), must be outside `~/.local/share/local-sandbox/`, `/tmp/claude`, every `extraWrite` `dir` (as a whole) and the places the `extraWrite` entries of earlier starts let the sandbox write (the paths matching their patterns, and below them; see `extraWrite` in "Configuration"), even when a symlink in such a place points outside now (the sandbox could point it elsewhere later), and even for a regular file (the sandbox, or a process left from such a start, could have written it). Letter case is not told apart. This is checked on every run, with the record of earlier starts read again for each run (a run fails if it cannot be read), and the final file must exist. The record is matched by path: after moving or copying a directory that was an `extraWrite` place, check what is in it yourself. The found path is run as it is (aqua's proxies need their names) |
+| `command` | The command and its arguments (no shell). The first is a name, found in PATH without the directories skipped (below), or an absolute path (`~/` is expanded). The way to the file must not go through a place the sandbox can write: every step of the path, and of the target of each symlink on the way (with `..` taken as the OS does), must be outside `~/.local/share/local-sandbox/`, `/tmp/claude`, `~/.claude/debug`, `~/.npm/_logs`, every `extraWrite` `dir` (as a whole) and the places the `extraWrite` entries of earlier starts let the sandbox write (the paths matching their patterns, and below them; see `extraWrite` in "Configuration"), even when a symlink in such a place points outside now (the sandbox could point it elsewhere later), and even for a regular file (the sandbox, or a process left from such a start, could have written it). Letter case is not told apart. This is checked on every run, with the record of earlier starts read again for each run (a run fails if it cannot be read), and the final file must exist. The record is matched by path: after moving or copying a directory that was an `extraWrite` place, check what is in it yourself. The found path is run as it is (aqua's proxies need their names) |
 | `format` | `text` (stdout, trimmed) or `json` |
 | `tokenField` | For `json`, where the value is (`a.b.c`) |
 | `expiresField` | For `json`, where the expiry is (optional): an ISO 8601 string or epoch milliseconds |
 | `cacheSeconds` | Without an expiry, how long a value is reused (default 300). `0`: taken once at start |
 | `hint` | What to show when the value cannot be obtained (optional) |
 
+- The PATH to find a name in, which the commands also run with, is yours without relative directories and without the directories the way to which goes through a place the sandbox can write, or that cannot be read (missing ones included), or that have a symlink the way to which goes through such a place (whatever it points to, even nothing). The commands may start other commands by name, and such a symlink would run what the sandbox puts there. The directories skipped for being unreadable or for a symlink (not missing ones) are written to `~/.local/state/local-sandbox/log/launcher.log` (`PATH: skipped <dir>: <reason>`; for `caCerts` at start, to the terminal) and in the error when a name is not found. This is checked each time a command runs, gpg signs, and `claude` is found at start; each directory and reason is logged once per process
 - Commands run in `~/.local/state/local-sandbox/` with that PATH, and fail after 30 seconds. If you use aqua, the versions are those of your own configuration (`AQUA_GLOBAL_CONFIG`, for example). Their output is never logged
 - A value with an expiry is refreshed 10 minutes before it; until it expires, the old value is used if refreshing fails. Refreshes are tried at most once per 30 seconds
 - Every value a mode uses is taken once at start; the launcher refuses to start if one cannot be obtained

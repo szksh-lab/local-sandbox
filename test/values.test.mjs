@@ -4,7 +4,7 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { rootCertificates } from 'node:tls'
 import { test } from 'node:test'
-import { staticErrors } from '../lib/config.mjs'
+import { historyPath, staticErrors, writablePlaces } from '../lib/config.mjs'
 import {
   CommandValue,
   GPG_PROGRAM_REGEXP,
@@ -653,4 +653,72 @@ test('caCerts leave out duplicates and the standard roots', async () => {
   assert.deepEqual(await collect(write('4.pem', rootCertificates[0], a, rootCertificates.at(-1))), [a])
   assert.deepEqual(await collect(write('5.pem', ...rootCertificates)), [])
   assert.deepEqual(logs, [])
+})
+
+test('the checks of commands and files see the places of the history', async () => {
+  const d = tmp()
+  const notes = path.join(d, 'notes')
+  exe(path.join(notes, 'bin/tool'), '#!/bin/sh\necho old\n')
+  exe(path.join(d, 'safe/tool'), '#!/bin/sh\necho safe\n')
+  fs.writeFileSync(path.join(notes, 'cfg'), '')
+  const history = { version: 1, extraWrite: [{ dir: notes, files: ['*'] }] }
+  const places = writablePlaces({}, d, history)
+  assert.match(linkChainError(path.join(notes, 'bin/tool'), places), /goes through .*\/notes\/bin, where the sandbox could write before \(extraWrite dir .*\/notes, files \*\)/)
+  assert.match(configFileError(path.join(notes, 'cfg'), places), /where the sandbox could write before/)
+  assert.equal(filteredPath(`${notes}/bin:${d}/safe`, places), `${d}/safe`)
+  assert.equal(resolveCommand('tool', { pathEnv: `${notes}/bin:${d}/safe`, roots: places, home: d }), path.join(d, 'safe/tool'))
+  const logs = []
+  fs.writeFileSync(path.join(notes, 'ca.pem'), '')
+  await collectCaCerts({ caCerts: [{ path: path.join(notes, 'ca.pem') }] }, { roots: places, home: d, log: (m) => logs.push(m) })
+  assert.match(logs[0], /caCerts\[0\]: .*where the sandbox could write before/)
+})
+
+test('runCommand reads the history again for each run', async () => {
+  const d = tmp()
+  const notes = path.join(d, 'notes')
+  exe(path.join(notes, 'bin/tool'), '#!/bin/sh\nprintf "%s" "$PATH"\n')
+  exe(path.join(d, 'safe/env'), '#!/bin/sh\n')
+  let history = { version: 1, extraWrite: [] }
+  const ctx = { pathEnv: `${notes}/bin:${d}/safe`, roots: writablePlaces({}, d, history), readHistory: () => history, home: d, cwd: d, env: {} }
+  assert.equal(await runCommand(['tool'], ctx), `${notes}/bin:${d}/safe`)
+  // An entry added since the start: the command and the PATH of the child.
+  history = { version: 1, extraWrite: [{ dir: notes, files: ['bin'] }] }
+  assert.throws(() => runCommand(['tool'], ctx), /not found in PATH/)
+  assert.throws(() => runCommand([path.join(notes, 'bin/tool')], ctx), /where the sandbox could write before/)
+  // The history cannot be read: this run fails.
+  ctx.readHistory = () => {
+    throw new Error('cannot use the history')
+  }
+  assert.throws(() => runCommand([path.join(d, 'safe/env')], ctx), /cannot use the history/)
+})
+
+test('PATH directories in which the history let the sandbox create files are skipped, whatever is in them', () => {
+  const d = tmp()
+  const notes = path.join(d, 'notes')
+  const bin = path.join(notes, 'bin')
+  fs.mkdirSync(bin, { recursive: true })
+  exe(path.join(d, 'safe/tool'))
+  fs.mkdirSync(path.join(d, 'foo'))
+  fs.symlinkSync(path.join(bin, 'sub'), path.join(d, 'foo/link'))
+  fs.mkdirSync(path.join(bin, 'sub'))
+  const places = (dir, files) => writablePlaces({}, d, { version: 1, extraWrite: [{ dir, files }] })
+  const logs = []
+  // The recorded dir itself, empty now: the sandbox could create a command there later.
+  const r = filteredPathInfo(`${bin}:${d}/safe`, places(bin, ['*']), (m) => logs.push(m))
+  assert.equal(r.path, `${d}/safe`)
+  assert.equal(r.skipped[0].reason, `${bin} is ${bin}, in which the sandbox could create files before (extraWrite dir ${bin}, files *); move it out of PATH, or if you have checked what is there, remove ${historyPath(d)} to forget the earlier entries`)
+  assert.equal(logs.length, 1)
+  // Below the recorded dir, with the first segments of a longer pattern.
+  assert.equal(filteredPath(`${bin}:${d}/safe`, places(notes, ['b*/*'])), `${d}/safe`)
+  assert.equal(filteredPath(`${bin}:${d}/safe`, places(notes, ['x/*'])), `${bin}:${d}/safe`)
+  // Patterns naming only what is below the dir's entries: kept (srt allows
+  // nothing directly in it). No pattern: kept.
+  assert.equal(filteredPath(`${notes}:${d}/safe`, places(notes, ['*/x'])), `${notes}:${d}/safe`)
+  assert.equal(filteredPath(`${bin}:${d}/safe`, places(notes, ['bin/sub/*'])), `${bin}:${d}/safe`)
+  assert.equal(filteredPath(`${bin}:${d}/safe`, places(bin, ['sub/*'])), `${bin}:${d}/safe`)
+  assert.equal(filteredPath(`${notes}:${d}/safe`, places(notes, [])), `${notes}:${d}/safe`)
+  // ".." after a symlink is taken as the OS takes it: foo/link/.. is bin.
+  assert.equal(filteredPath(`${d}/foo/link/..:${d}/safe`, places(bin, ['*.sh'])), `${d}/safe`)
+  // Without the history: kept.
+  assert.equal(filteredPath(`${bin}:${d}/safe`, writablePlaces({}, d, { version: 1, extraWrite: [] })), `${bin}:${d}/safe`)
 })

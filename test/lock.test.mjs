@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { LockTimeoutError, withLock } from '../lib/lock.mjs'
+import { LockTimeoutError, withLock, withLockRetryOnChange } from '../lib/lock.mjs'
 import { makeTmpdir } from './tmpdir.mjs'
 
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT']
@@ -151,6 +151,107 @@ test('gives up after timeoutMs without running fn or touching the lock of anothe
   assert.equal(fs.existsSync(path.join(lock, 'f')), true)
 })
 
+test('a negative timeoutMs gives up at once, without waiting', async () => {
+  const lock = path.join(tmpdir(), 'lock')
+  fs.mkdirSync(lock)
+  const start = Date.now()
+  await assert.rejects(withLock(lock, () => {}, { signals: SIGNALS, timeoutMs: -1 }), LockTimeoutError)
+  // Less than one wait between tries (100ms).
+  assert.ok(Date.now() - start < 90, `took ${Date.now() - start}ms`)
+  assert.equal(fs.existsSync(lock), true)
+})
+
+test('a negative timeoutMs takes a free lock', async () => {
+  const lock = path.join(tmpdir(), 'lock')
+  assert.equal(await withLock(lock, () => 'value', { signals: SIGNALS, timeoutMs: -1 }), 'value')
+  assert.equal(fs.existsSync(lock), false)
+})
+
+// ---------- withLockRetryOnChange ----------
+
+// Records the calls of the hooks, in order.
+function retrySetup(judgeResults, { onJudge = () => {} } = {}) {
+  const calls = []
+  let i = 0
+  const opts = {
+    signals: SIGNALS,
+    timeoutMs: -1,
+    onTaken: () => calls.push('onTaken'),
+  }
+  const hooks = {
+    judge: async (lock) => {
+      calls.push('judge')
+      onJudge(lock)
+      return judgeResults[i++]
+    },
+    onRetaken: () => calls.push('onRetaken'),
+  }
+  const fn = () => {
+    calls.push('fn')
+    return 'value'
+  }
+  return { calls, opts, hooks, fn }
+}
+
+test('withLockRetryOnChange: takes a free lock without judging it', async () => {
+  const lock = path.join(tmpdir(), 'lock')
+  const { calls, opts, hooks, fn } = retrySetup([])
+  assert.equal(await withLockRetryOnChange(lock, fn, opts, hooks), 'value')
+  assert.deepEqual(calls, ['onTaken', 'fn'])
+})
+
+test('withLockRetryOnChange: gives up with the message of the one judgement when the lock did not change', async () => {
+  const lock = path.join(tmpdir(), 'lock')
+  fs.mkdirSync(lock)
+  const { calls, opts, hooks, fn } = retrySetup([{ message: 'left behind', changed: false }])
+  await assert.rejects(withLockRetryOnChange(lock, fn, opts, hooks), (e) => e instanceof LockTimeoutError && e.lock === lock && e.message === 'left behind')
+  assert.deepEqual(calls, ['judge'])
+  assert.equal(fs.existsSync(lock), true)
+})
+
+test('withLockRetryOnChange: takes the lock once more when it changed and was removed', async () => {
+  const lock = path.join(tmpdir(), 'lock')
+  fs.mkdirSync(lock)
+  const { calls, opts, hooks, fn } = retrySetup([{ message: 'changed', changed: true }], { onJudge: (l) => fs.rmdirSync(l) })
+  assert.equal(await withLockRetryOnChange(lock, fn, opts, hooks), 'value')
+  assert.deepEqual(calls, ['judge', 'onTaken', 'onRetaken', 'fn'])
+  assert.equal(fs.existsSync(lock), false)
+})
+
+test('withLockRetryOnChange: the try once more does not wait, even with a long timeoutMs', async () => {
+  const lock = path.join(tmpdir(), 'lock')
+  fs.mkdirSync(lock)
+  const { calls, opts, hooks, fn } = retrySetup([
+    { message: 'changed', changed: true },
+    { message: 'busy', changed: false },
+  ])
+  // The first try waits timeoutMs (300ms). The second must not wait it again.
+  const start = Date.now()
+  await assert.rejects(withLockRetryOnChange(lock, fn, { ...opts, timeoutMs: 300 }, hooks), (e) => e instanceof LockTimeoutError && e.message === 'busy')
+  const took = Date.now() - start
+  assert.ok(took >= 300 && took < 550, `took ${took}ms`)
+  assert.deepEqual(calls, ['judge', 'judge'])
+})
+
+test('withLockRetryOnChange: tries once more only, and gives up with the second message even if the lock changed again', async () => {
+  const lock = path.join(tmpdir(), 'lock')
+  fs.mkdirSync(lock)
+  const { calls, opts, hooks, fn } = retrySetup([
+    { message: 'changed', changed: true },
+    { message: 'changed again', changed: true },
+  ])
+  await assert.rejects(withLockRetryOnChange(lock, fn, opts, hooks), (e) => e instanceof LockTimeoutError && e.message === 'changed again')
+  assert.deepEqual(calls, ['judge', 'judge'])
+  assert.equal(fs.existsSync(lock), true)
+})
+
+test('withLockRetryOnChange: an error other than the timeout is thrown without judging', async () => {
+  const lock = path.join(tmpdir(), 'no-such-dir', 'lock')
+  const { calls, opts, hooks, fn } = retrySetup([])
+  await assert.rejects(withLockRetryOnChange(lock, fn, opts, hooks), (e) => e.code === 'ENOENT')
+  assert.deepEqual(calls, [])
+})
+
 test('throws at once when the lock cannot be created for another reason', async () => {
   const lock = path.join(tmpdir(), 'missing', 'lock')
   let ran = false
@@ -171,6 +272,7 @@ test('throws at once when the lock cannot be created for another reason', async 
 //   waitSent: fn prints ready and stays until the parent creates the file sent
 //   leaveFile: fn puts a file in the lock, so that removing it fails
 //   fail: fn throws
+//   failUndefined: fn throws undefined
 // fn prints ran. onSignal and onRemoveError wait a little and then print what
 // they got, so that the line is lost if withLock does not wait for them.
 const CHILD = `
@@ -197,13 +299,14 @@ try {
     }
     out('ran')
     if (o.fail) throw new Error('work failed')
+    if (o.failUndefined) throw undefined
     return 'value'
   }, {
     signals: ${JSON.stringify(SIGNALS)},
     timeoutMs: o.timeoutMs ?? ${LONG},
-    onSignal: async (sig, { error, rmError }) => {
+    onSignal: async (sig, { error, rmError, failed }) => {
       await new Promise((r) => setTimeout(r, 50))
-      out(\`signal \${sig} error=\${error?.message ?? '-'} rm=\${rmError?.code ?? '-'}\`)
+      out(\`signal \${sig} failed=\${failed} error=\${error?.message ?? '-'} rm=\${rmError?.code ?? '-'}\`)
     },
     // Never called when a signal stops it: the lines would be lost then.
     onRemoveError: async (rmError) => {
@@ -213,7 +316,7 @@ try {
   })
   out('returned ' + got)
 } catch (e) {
-  out('threw ' + (e.code ?? e.message))
+  out('threw ' + (e?.code ?? e?.message))
 }
 `
 
@@ -239,7 +342,7 @@ for (const awaitChild of [false, true]) {
     const lock = path.join(tmpdir(), 'lock')
     const r = await runChild(lock, { awaitChild, self: ['SIGTERM'] })
     assert.equal(r.signal, 'SIGTERM')
-    assert.equal(r.out, 'ran\nsignal SIGTERM error=- rm=-\n')
+    assert.equal(r.out, 'ran\nsignal SIGTERM failed=false error=- rm=-\n')
     assert.equal(fs.existsSync(lock), false)
   })
 }
@@ -252,7 +355,7 @@ for (const sig of SIGNALS) {
       fs.writeFileSync(`${lock}.sent`, '')
     })
     assert.equal(r.signal, sig)
-    assert.equal(r.out, `ready\nran\nsignal ${sig} error=- rm=-\n`)
+    assert.equal(r.out, `ready\nran\nsignal ${sig} failed=false error=- rm=-\n`)
     assert.equal(fs.existsSync(lock), false)
   })
 }
@@ -261,7 +364,7 @@ test('a signal wins over the error of fn, which goes to onSignal', async () => {
   const lock = path.join(tmpdir(), 'lock')
   const r = await runChild(lock, { self: ['SIGINT'], fail: true })
   assert.equal(r.signal, 'SIGINT')
-  assert.equal(r.out, 'ran\nsignal SIGINT error=work failed rm=-\n')
+  assert.equal(r.out, 'ran\nsignal SIGINT failed=true error=work failed rm=-\n')
   assert.equal(fs.existsSync(lock), false)
 })
 
@@ -269,7 +372,7 @@ test('a signal wins over the error of removing the lock, which goes to onSignal'
   const lock = path.join(tmpdir(), 'lock')
   const r = await runChild(lock, { self: ['SIGINT'], leaveFile: true })
   assert.equal(r.signal, 'SIGINT')
-  assert.equal(r.out, 'ran\nsignal SIGINT error=- rm=ENOTEMPTY\n')
+  assert.equal(r.out, 'ran\nsignal SIGINT failed=false error=- rm=ENOTEMPTY\n')
   assert.equal(fs.existsSync(path.join(lock, 'f')), true)
 })
 
@@ -277,7 +380,16 @@ test('a signal wins over both errors, which go to onSignal apart', async () => {
   const lock = path.join(tmpdir(), 'lock')
   const r = await runChild(lock, { self: ['SIGINT'], leaveFile: true, fail: true })
   assert.equal(r.signal, 'SIGINT')
-  assert.equal(r.out, 'ran\nsignal SIGINT error=work failed rm=ENOTEMPTY\n')
+  assert.equal(r.out, 'ran\nsignal SIGINT failed=true error=work failed rm=ENOTEMPTY\n')
+  assert.equal(fs.existsSync(path.join(lock, 'f')), true)
+})
+
+// fn's error is then undefined itself: failed tells that fn threw.
+test('a signal wins over fn throwing undefined and the error of removing the lock', async () => {
+  const lock = path.join(tmpdir(), 'lock')
+  const r = await runChild(lock, { self: ['SIGINT'], leaveFile: true, failUndefined: true })
+  assert.equal(r.signal, 'SIGINT')
+  assert.equal(r.out, 'ran\nsignal SIGINT failed=true error=- rm=ENOTEMPTY\n')
   assert.equal(fs.existsSync(path.join(lock, 'f')), true)
 })
 
@@ -289,7 +401,7 @@ test('of two signals, the first one stops it', async () => {
   const lock = path.join(tmpdir(), 'lock')
   const r = await runChild(lock, { self: ['SIGTERM', 'SIGINT'] })
   assert.equal(r.signal, 'SIGTERM')
-  assert.equal(r.out, 'ran\nsignal SIGTERM error=- rm=-\n')
+  assert.equal(r.out, 'ran\nsignal SIGTERM failed=false error=- rm=-\n')
   assert.equal(fs.existsSync(lock), false)
 })
 

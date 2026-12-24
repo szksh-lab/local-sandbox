@@ -112,3 +112,20 @@ test('runs the command when the cleanup process fails', () => {
     fs.rmSync(d, { recursive: true, force: true })
   }
 })
+
+const hupState = "/usr/bin/perl -e 'print $SIG{HUP} // q(default), qq(\\n)'; echo \"${SBX_NOHUP-unset}\""
+
+test('SBX_NOHUP=1 starts the command with SIGHUP ignored, and hides the variable', () => {
+  const r = runInner({ ...base, SBX_NOHUP: '1' }, '/bin/bash', '-c', hupState)
+  assert.equal(r.stderr, '')
+  assert.equal(r.status, 0)
+  assert.equal(r.stdout, 'IGNORE\nunset\n')
+})
+
+test('without SBX_NOHUP=1 the command gets SIGHUP as usual', () => {
+  for (const env of [base, { ...base, SBX_NOHUP: '0' }]) {
+    const r = runInner(env, '/bin/bash', '-c', hupState)
+    assert.equal(r.status, 0)
+    assert.equal(r.stdout, 'default\nunset\n')
+  }
+})

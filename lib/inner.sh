@@ -36,4 +36,12 @@ fi
 unset SBX_LAUNCHER_PID SBX_MARKER
 exec 3>&-
 
+# nohup sbx ...: the command starts with SIGHUP ignored, as with nohup
+# outside the sandbox (the launcher's child gets the default). After the
+# cleanup process, which ignores it by itself.
+if [ "${SBX_NOHUP:-}" = 1 ]; then
+  trap '' HUP
+fi
+unset SBX_NOHUP
+
 exec "$@"

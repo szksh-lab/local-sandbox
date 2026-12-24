@@ -46,13 +46,21 @@ class FakeOutput extends EventEmitter {
   rows = 30
   // While set, writes fail with it (and nothing is written).
   fail
+  // A slow terminal: each write's callback is called this many ms later, or
+  // never if Infinity.
+  delay
   writes = 0
+  constructor({ delay } = {}) {
+    super()
+    this.delay = delay
+  }
   write(d, cb) {
     this.writes++
     const err = this.fail
     if (!err) this.chunks.push(Buffer.from(d))
     // Like a stream, the callback is called later.
-    if (cb) process.nextTick(() => cb(err))
+    if (cb && this.delay === undefined) process.nextTick(() => cb(err))
+    else if (cb && this.delay !== Infinity) setTimeout(() => cb(err), this.delay)
     return !err
   }
   text() {
@@ -60,11 +68,11 @@ class FakeOutput extends EventEmitter {
   }
 }
 
-function run(script, { foreground = true } = {}) {
+function run(script, { foreground = true, delay } = {}) {
   const native = loadNative(nativePath(srcDir))
   const pty = openPty(native, { cols: 90, rows: 25 })
   const stdin = new FakeInput()
-  const stdout = new FakeOutput()
+  const stdout = new FakeOutput({ delay })
   const term = { foreground, size: undefined }
   const relay = new Relay({ native, master: pty.master, input: stdin, output: stdout, isForeground: () => term.foreground, readSize: () => term.size })
   const child = spawn('/bin/bash', ['-c', script], { stdio: ptyStdio(true, pty.slave), detached: true })
@@ -249,6 +257,36 @@ test('drain returns after a moment when the output never stops', { skip: process
   const { relay, child } = run('while :; do echo x; /bin/sleep 0.005; done')
   relay.start()
   await sleep(20)
+  const t = Date.now()
+  await relay.drain()
+  const took = Date.now() - t
+  child.kill('SIGKILL')
+  await exitOf(child)
+  await relay.close()
+  assert.ok(took >= 150 && took <= 400, `drain took ${took} ms`)
+})
+
+test('drain waits while the output is being written to a slow terminal', { skip: process.platform !== 'darwin' }, async () => {
+  // 2000 bytes and END at once, then nothing. The pty is read 1024 bytes at a
+  // time, and the next read waits for the write: two writes of 40 ms each.
+  const { stdout, relay, child } = run(`stty -opost; head -c 2000 /dev/zero | tr '\\0' x; echo END; sleep 2`, { delay: 40 })
+  relay.start()
+  while (!stdout.text().includes('x')) await sleep(2)
+  const t = Date.now()
+  await relay.drain()
+  const took = Date.now() - t
+  const out = stdout.text()
+  child.kill('SIGKILL')
+  await exitOf(child)
+  await relay.close()
+  assert.match(out, /END/, `drain returned after ${took} ms, before the output was written`)
+  assert.ok(took <= 400, `drain took ${took} ms`)
+})
+
+test('drain returns after a moment when a write to the terminal never ends', { skip: process.platform !== 'darwin' }, async () => {
+  const { stdout, relay, child } = run('echo x; sleep 2', { delay: Infinity })
+  relay.start()
+  while (!stdout.text().includes('x')) await sleep(2)
   const t = Date.now()
   await relay.drain()
   const took = Date.now() - t

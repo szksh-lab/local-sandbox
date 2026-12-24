@@ -137,7 +137,7 @@ test('OSC, DCS, APC, PM and SOS are removed with their terminators', () => {
   drop(`${E}]52;c;?\x07`, 'z')
   drop(`${E}P$qm${E}\\`, 'z')
   drop(`${E}P+q544e${E}\\`, 'z')
-  drop(`${E}]8;;https://example.com${E}\\`, 'z')
+  drop(`${E}]8;;file:///etc/passwd${E}\\`, 'z')
 })
 
 test('an ESC in a string ends it and starts a new sequence', () => {
@@ -217,4 +217,132 @@ test('stats escapes everything but printable ASCII, and the backslash', () => {
   const { f } = run(`${E}]0;\xc2\x9b\x9b\\ a${E}\\`)
   assert.deepEqual(f.stats().samples, ['\\x1B]0;\\xC2\\x9B\\x9B\\x5C a\\x1B\\x5C'])
   assert.equal(escapeBytes([0x41, 0x5c, 0x7f, 0x20]), 'A\\x5C\\x7F ')
+})
+
+// OSC 8 (links)
+const ST = `${E}\\`
+const open = (params, uri) => `${E}]8;${params};${uri}${ST}`
+const CLOSE = `${E}]8;;${ST}`
+
+test('an http or https OSC 8 passes, with ST at the end', () => {
+  pass(`a${open('', 'https://example.com/a?b=c;d#e')}link${CLOSE}b`)
+  pass(open('', 'http://x'))
+  // The scheme in any case.
+  pass(open('', 'HTTPS://example.com/'))
+  pass(open('', 'Http://example.com/'))
+  // Ended with BEL: written with ST.
+  assert.equal(run(`${E}]8;;https://x\x07l${E}]8;;\x07`).out, `${open('', 'https://x')}l${CLOSE}`)
+  const { f } = run(`${open('', 'https://x')}l${CLOSE}`)
+  assert.equal(f.stats().count, 0)
+})
+
+test('the end of a link passes without its params', () => {
+  assert.equal(run(`${E}]8;id=1;${ST}`).out, CLOSE)
+})
+
+test('only the first id parameter is kept', () => {
+  assert.equal(run(open('id=a:foo=1:id=b', 'https://x')).out, open('id=a', 'https://x'))
+  assert.equal(run(open('foo=1:id=a', 'https://x')).out, open('id=a', 'https://x'))
+  assert.equal(run(open('foo=1', 'https://x')).out, open('', 'https://x'))
+  // An empty id is not kept.
+  assert.equal(run(open('id=:id=b', 'https://x')).out, open('id=b', 'https://x'))
+  assert.equal(run(open('id', 'https://x')).out, open('', 'https://x'))
+})
+
+test('other schemes and malformed OSC 8 are removed', () => {
+  for (const uri of ['file:///etc/passwd', 'ssh://host', 'javascript:alert(1)', 'example.com', 'https://', 'https:x', ' https://x']) {
+    drop(open('', uri), 'rest')
+  }
+  // No ';' after the params.
+  drop(`${E}]8;https://x${ST}`, 'rest')
+  drop(`${E}]8;${ST}`, 'rest')
+  // Other OSCs, and OSC 8 without ';'.
+  drop(`${E}]0;title${ST}`, 'rest')
+  drop(`${E}]80;x${ST}`, 'rest')
+  drop(`${E}]8x;;https://x${ST}`, 'rest')
+  drop(`${E}]${ST}`, 'rest')
+  const { f } = run(open('', 'file:///x'))
+  assert.deepEqual(f.stats(), { count: 1, samples: ['\\x1B]8;;file:///x\\x1B\\x5C'] })
+})
+
+test('an OSC 8 with a byte other than printable ASCII but space is removed up to its end', () => {
+  for (const b of ['\x00', '\x01', '\x09', '\x0a', ' ', '\x7f', '\x80', '\x9b', '\xc2\x9b', '\xe6\x97\xa5']) {
+    drop(open('', `https://x/${b}y`), 'rest')
+    drop(open(`id=${b}`, 'https://x'), 'rest')
+  }
+  // Removed up to BEL too.
+  drop(`${E}]8;;https://x/ y\x07`, 'rest')
+  // Percent-encoded passes.
+  pass(open('', 'https://x/%E6%97%A5'))
+  const { f } = run(open('', 'https://x/ y'))
+  assert.equal(f.stats().count, 1)
+})
+
+test('the params up to 256 bytes and the URI up to 2083 bytes pass', () => {
+  const id = `id=${'a'.repeat(253)}`
+  const uri = `https://${'a'.repeat(2083 - 8)}`
+  pass(open(id, uri))
+  drop(open(`${id}a`, 'https://x'), 'rest')
+  drop(open('', `${uri}a`), 'rest')
+  // Removed byte by byte: a huge one is removed whole, up to its end.
+  drop(open('', `https://${'a'.repeat(100000)}`), 'rest')
+  const { f } = run(open('', `${uri}a`))
+  assert.deepEqual(f.stats(), { count: 1, samples: [escapeBytes(Buffer.from(`${E}]8;;${uri}`.slice(0, 32), 'latin1'))] })
+})
+
+test('CAN, SUB and ESC end an OSC 8, which is removed', () => {
+  drop(`${E}]8;;https://x\x18`, 'rest')
+  drop(`${E}]8;;https://x\x1a`, 'rest')
+  drop(`${E}]8\x18`, 'rest')
+  // An ESC but ESC \ starts a new sequence.
+  assert.equal(run(`${E}]8;;https://x${E}[31mred`).out, `${E}[31mred`)
+  assert.equal(run(`${E}]8;;https://x${E}]8;;https://y${ST}`).out, open('', 'https://y'))
+  assert.equal(run(`${E}]8${E}[31m`).out, `${E}[31m`)
+  const { f } = run(`${E}]8;;https://x${E}[31m`)
+  assert.deepEqual(f.stats(), { count: 1, samples: ['\\x1B]8;;https://x\\x1B'] })
+})
+
+test('an OSC 8 split between chunks is judged with the rest', () => {
+  const s = `a${open('id=1', 'https://example.com/')}link${CLOSE}b`
+  const f = new TermFilter()
+  const out = []
+  for (const c of Buffer.from(s, 'latin1')) out.push(f.push(Buffer.from([c])))
+  f.end()
+  assert.equal(Buffer.concat(out).toString('latin1'), s)
+  // Nothing of it is written before it is judged.
+  const g = new TermFilter()
+  assert.equal(g.push(Buffer.from(`a${E}]8;;https://x`, 'latin1')).toString('latin1'), 'a')
+  assert.equal(g.push(Buffer.from(`${E}`, 'latin1')).length, 0)
+  assert.equal(g.push(Buffer.from('\\', 'latin1')).toString('latin1'), open('', 'https://x'))
+  // A long OSC 8 held back and ended with BEL in a small chunk.
+  const uri = `https://${'a'.repeat(2083 - 8)}`
+  const h = new TermFilter()
+  assert.equal(h.push(Buffer.from(`${E}]8;id=${'b'.repeat(253)};${uri}`, 'latin1')).length, 0)
+  assert.equal(h.push(Buffer.from('\x07', 'latin1')).toString('latin1'), open(`id=${'b'.repeat(253)}`, uri))
+})
+
+test('end() ends a link left open, once, and removes an OSC 8 not ended', () => {
+  const f = new TermFilter()
+  assert.equal(f.push(Buffer.from(`${open('', 'https://x')}link`, 'latin1')).toString('latin1'), `${open('', 'https://x')}link`)
+  assert.equal(f.end().toString('latin1'), CLOSE)
+  assert.equal(f.end().length, 0)
+  // Ended by the command: nothing to write.
+  const g = new TermFilter()
+  g.push(Buffer.from(`${open('', 'https://x')}l${CLOSE}`, 'latin1'))
+  assert.equal(g.end().length, 0)
+  // A removed link does not open one.
+  const h = new TermFilter()
+  h.push(Buffer.from(open('', 'file:///x'), 'latin1'))
+  assert.equal(h.end().length, 0)
+  // An OSC 8 not ended is removed; the link opened before it is ended.
+  const k = new TermFilter()
+  assert.equal(k.push(Buffer.from(`${open('', 'https://x')}l${E}]8;;https://y`, 'latin1')).toString('latin1'), `${open('', 'https://x')}l`)
+  assert.equal(k.end().toString('latin1'), CLOSE)
+  assert.equal(k.stats().count, 1)
+  for (const rest of [`${E}]`, `${E}]8`, `${E}]8;`, `${E}]8;;https://y${E}`]) {
+    const m = new TermFilter()
+    assert.equal(m.push(Buffer.from(rest, 'latin1')).length, 0)
+    assert.equal(m.end().length, 0)
+    assert.equal(m.stats().count, 1, JSON.stringify(rest))
+  }
 })

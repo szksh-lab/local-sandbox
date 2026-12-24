@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { ReplacedError, ensureDirAt, inExistingDir, inRealDir, removeAt, replaceAt, replaceWith, splitRel } from '../lib/replace.mjs'
+import { makeTmpdir, removeAfter } from './tmpdir.mjs'
 
-const tmpdir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'replace-test-'))
+const tmpdir = () => makeTmpdir('replace-test-')
 const work = (d) => {
   const w = path.join(d, '..', `${path.basename(d)}-work`)
   fs.mkdirSync(w, { recursive: true })
+  removeAfter(w)
   return w
 }
 const mkdirWith = (d, name, body) => {

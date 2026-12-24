@@ -13,7 +13,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const SIGSTOP = os.constants.signals.SIGSTOP
 const SIGTSTP = os.constants.signals.SIGTSTP
 
-// A stand-in for the Relay: records suspend and resume.
+// A stand-in for the Relay: records suspend, resume and refresh.
 class FakeRelay {
   calls = []
   suspended = false
@@ -26,6 +26,9 @@ class FakeRelay {
     this.calls.push('resume')
     this.suspended = false
     return true
+  }
+  refresh() {
+    this.calls.push('refresh')
   }
   async drain() {
     this.calls.push('drain')
@@ -587,6 +590,28 @@ for (const sigcontFirst of [false, true]) {
     await t.closed
   })
 }
+
+test('on SIGCONT the relay sets the terminal again, then the input follows the foreground', async () => {
+  const { relay, state, job, events, closed } = setup()
+  job.continued()
+  assert.deepEqual(relay.calls, ['refresh', 'resume'])
+  // bg: refresh does nothing there (the relay checks), and the input is held.
+  state.foreground = false
+  job.continued()
+  assert.deepEqual(relay.calls.slice(2), ['refresh', 'suspend'])
+  job.end()
+  events.end()
+  await closed
+})
+
+test('no refresh after end()', async () => {
+  const { relay, job, events, closed } = setup()
+  job.end()
+  job.continued()
+  assert.equal(relay.calls.includes('refresh'), false)
+  events.end()
+  await closed
+})
 
 test('killAll ends the command group and the pty-session group', async () => {
   const { kills, job, send, events, closed } = setup()

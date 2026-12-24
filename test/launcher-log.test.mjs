@@ -61,6 +61,14 @@ test('a fatal before anything is logged creates the log with the fatal line', ()
   assert.equal(fs.statSync(logFile(h)).mode & 0o777, 0o600)
 })
 
+test('a fatal escapes the controls on stderr and in the log', () => {
+  const h = home()
+  const r = run(src, h, ['--\x1b]0;x\x07\x9b2J'])
+  assert.equal(r.status, 1)
+  assert.equal(r.stderr, 'sandbox: unknown option: --\\x1B]0;x\\x07\\u009B2J\n')
+  assert.deepEqual(logLines(h), ['fatal: unknown option: --\\x1B]0;x\\x07\\u009B2J'])
+})
+
 test('a fatal keeps the lines logged before it', () => {
   const h = home()
   const r = run(src, h, tokenArgs)

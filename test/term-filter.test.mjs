@@ -194,6 +194,39 @@ test('autoWrapOff follows ?7 split between chunks, and not one cut off at the en
   assert.equal(g.stats().count, 1)
 })
 
+test('cursorHidden tells whether the last ?25 passed hid the cursor, also split between chunks', () => {
+  const f = new TermFilter()
+  assert.equal(f.cursorHidden, false)
+  f.push(Buffer.from(`${E}[?25l`))
+  assert.equal(f.cursorHidden, true)
+  f.push(Buffer.from(`${E}[?25h`))
+  assert.equal(f.cursorHidden, false)
+  assert.equal(f.push(Buffer.from(`${E}[?2`)).toString(), '')
+  assert.equal(f.push(Buffer.from('5l')).toString(), `${E}[?25l`)
+  assert.equal(f.cursorHidden, true)
+  // Removed sequences change nothing.
+  f.push(Buffer.from(`${E}[?7;25h${E}[?025h${E}[25h`))
+  assert.equal(f.cursorHidden, true)
+  // ?7 does not change the cursor, nor ?25 auto-wrap.
+  f.push(Buffer.from(`${E}[?7l`))
+  assert.equal(f.cursorHidden, true)
+  f.push(Buffer.from(`${E}[?25h`))
+  assert.equal(f.autoWrapOff, true)
+})
+
+test('wrapSeq and cursorSeq count the ?7 and ?25 passed, not the removed ones', () => {
+  const f = new TermFilter()
+  assert.deepEqual([f.wrapSeq, f.cursorSeq], [0, 0])
+  f.push(Buffer.from(`${E}[?7l${E}[?7l${E}[?25h`))
+  assert.deepEqual([f.wrapSeq, f.cursorSeq], [2, 1])
+  f.push(Buffer.from(`${E}[?7;25l${E}[?07h${E}[31m`))
+  assert.deepEqual([f.wrapSeq, f.cursorSeq], [2, 1])
+  f.push(Buffer.from(`${E}[?`))
+  assert.deepEqual([f.wrapSeq, f.cursorSeq], [2, 1])
+  f.push(Buffer.from('25l'))
+  assert.deepEqual([f.wrapSeq, f.cursorSeq], [2, 2])
+})
+
 test('end removes what is held back, and can be called twice', () => {
   for (const s of [E, `${E}[31`, `${E}(`, `${E}#`, `${E}]0;t`, `${E}]0;t${E}`, `${E}[${'1'.repeat(300)}`, '\xe3\x81']) {
     const f = new TermFilter()

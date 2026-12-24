@@ -171,8 +171,8 @@ test('throws at once when the lock cannot be created for another reason', async 
 //   waitSent: fn prints ready and stays until the parent creates the file sent
 //   leaveFile: fn puts a file in the lock, so that removing it fails
 //   fail: fn throws
-// fn prints ran. onSignal waits a little and then prints what it got, so that
-// its line is lost if withLock does not wait for it.
+// fn prints ran. onSignal and onRemoveError wait a little and then print what
+// they got, so that the line is lost if withLock does not wait for them.
 const CHILD = `
 import fs from 'node:fs'
 import path from 'node:path'
@@ -204,6 +204,11 @@ try {
     onSignal: async (sig, { error, rmError }) => {
       await new Promise((r) => setTimeout(r, 50))
       out(\`signal \${sig} error=\${error?.message ?? '-'} rm=\${rmError?.code ?? '-'}\`)
+    },
+    // Never called when a signal stops it: the lines would be lost then.
+    onRemoveError: async (rmError) => {
+      await new Promise((r) => setTimeout(r, 50))
+      out(\`removeError \${rmError?.code ?? '-'}\`)
     },
   })
   out('returned ' + got)

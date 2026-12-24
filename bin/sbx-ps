@@ -138,8 +138,9 @@ done
 rows=()
 for row in ${found[@]+"${found[@]}"}; do
   pid=${row%%$'\t'*}
-  # lstart is 24 characters wide. ps escapes control characters in command.
-  info=$(/bin/ps -o lstart=,command= -p "$pid") || continue
+  # lstart is 24 characters wide in the C locale. ps escapes control
+  # characters in command.
+  info=$(LC_ALL=C /bin/ps -o lstart=,command= -p "$pid") || continue
   cmd=${info:24}
   cmd=${cmd#"${cmd%%[! ]*}"}
   rows+=("$pid"$'\t'"${info:0:24}"$'\t'"${row#*$'\t'}"$'\t'"$cmd")

@@ -276,6 +276,7 @@ It prints `no sandbox processes` if there are none. The exit code is 0 either wa
   - processes in other sandboxes with `LOCAL_SANDBOX=1` in their arguments may be listed
 - `VERSION`: the copy under `installed/`. `(current)` marks the copy `current` points at; `unknown` when it cannot be told. `env` rows never get `(current)`, because a process can rewrite its own environment
 - Processes the sandbox had launchd start (`open -a`, for one) run outside the sandbox and are not listed
+- `sbx-ps` takes the list of pids and then checks them one by one, so a process that keeps changing its pid (forking and ending the parent every few milliseconds) can slip through. Leftover processes that just run are found
 - Searching by the markers needs the helper `libexec/sandbox-check`, compiled by `sbx-approve` (Command Line Tools). Without it, or without the marker files (they are created when `sclaude` or `sbx` starts), `sbx-ps` warns and searches by the environment only. Then the current version's processes are listed as `env` too, and those whose `VERSION` is the current copy get `(current?)`. Without the helper, processes outside any sandbox with `LOCAL_SANDBOX=1` in their arguments may be listed too
 - If a process could not be checked, its pid is printed to stderr
 
@@ -283,7 +284,7 @@ It prints `no sandbox processes` if there are none. The exit code is 0 either wa
 
 After an update, run `sbx-ps`, end the rows that are neither `(current)` nor `(current?)` with `kill <pid>`, and run `sbx-ps` again to see them gone.
 
-- Between versions with markers: if `sbx-ps` prints none of the warnings (no helper, no marker files, pids it could not check), and no row lacks `(current)`, no process of an old version with markers is left
+- Between versions with markers: if `sbx-ps` prints none of the warnings (no helper, no marker files, pids it could not check), and no row lacks `(current)`, no process of an old version with markers is left (unless it evades `sbx-ps` as described above)
 - Processes of versions without markers (before `sbx-ps`) are found only by their environment, so the check above cannot rule them out. To be sure, restart the Mac once after the first update to a version with markers
 - The first update to a version with `sbx-ps` is installed by the previous `sbx-approve`, which does not compile the helper or show the link of `sbx-ps`. Approve the same commit again with the new `~/.local/state/local-sandbox/current/bin/sbx-approve` (it compiles the helper), and link `sbx-ps` (see "First install")
 

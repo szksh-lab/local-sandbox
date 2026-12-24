@@ -980,3 +980,83 @@ test('an install directory under a place of the history fails to load', () => {
   writeHistory(home, [{ dir: path.join(home, 'notes'), files: ['*'] }])
   assert.throws(() => loadConfig({ srcDir: install, home, env: {} }), /is installed in .*, which overlaps .*, where the sandbox could write before/)
 })
+
+// ---------- names made in the sandbox in the messages ----------
+
+// A name with LF must not start a line of its own in a message (a forged
+// "sandbox: ..." line): LF in such a path is shown as \x0A.
+const FORGED = 'x\nsandbox: error: fake'
+const SHOWN = 'x\\x0Asandbox: error: fake'
+
+function configError(home, opts = {}) {
+  try {
+    loadConfig({ srcDir, home, env: {}, ...opts })
+  } catch (e) {
+    return e.message
+  }
+  assert.fail('loadConfig did not fail')
+}
+
+test('scanExtraWrite shows LF in the names it reports as \\x0A', () => {
+  const home = tmpHome()
+  const dir = path.join(home, 'tasks')
+  fs.mkdirSync(path.join(dir, `w*${FORGED}`), { recursive: true })
+  fs.mkdirSync(path.join(dir, `d${FORGED}`), { recursive: true })
+  fs.symlinkSync('/etc', path.join(dir, `l${FORGED}`))
+  const warnings = []
+  const problems = scanExtraWrite(resolveExtraWrite({ extraWrite: [{ dir, files: ['*'] }] }, home), (m) => warnings.push(m))
+  assert.deepEqual(warnings, [`removing a symlink in ${dir}: ${dir}/l${SHOWN}`])
+  assert.deepEqual(problems.sort(), [`${dir}/d${SHOWN} is a directory matching *`, `${dir}/w*${SHOWN} has *, ?, [ or ] in its name`])
+})
+
+test('the resolved dir of extraWrite and outerRepos in config errors shows LF as \\x0A', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, `q[${FORGED}`))
+  fs.symlinkSync(path.join(home, `q[${FORGED}`), path.join(home, 'l'))
+  const repos = path.join(home, '.local/share/local-sandbox/repos')
+  fs.mkdirSync(path.join(repos, FORGED), { recursive: true })
+  fs.symlinkSync(path.join(repos, FORGED), path.join(home, 'r'))
+  writeUser(home, { extraWrite: [{ dir: '~/l', files: ['*'] }], outerRepos: ['~/r'] })
+  const msg = configError(home)
+  assert.ok(msg.includes(`extraWrite: dir ~/l (${home}/q[${SHOWN}) cannot have *, ?, [ or ]`), msg)
+  assert.ok(msg.includes(`outerRepos: ~/r (${repos}/${SHOWN}) is in`), msg)
+  assert.ok(!msg.includes(FORGED), msg)
+})
+
+test('the place an extraWrite dir goes through shows LF as \\x0A', () => {
+  // ~/old/l, left by a sandbox of an earlier start, points into the current
+  // extraWrite dir ~/cur, which the walk reports as the first writable place.
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'old'))
+  fs.mkdirSync(path.join(home, 'cur', FORGED), { recursive: true })
+  fs.symlinkSync(path.join(home, 'cur', FORGED), path.join(home, 'old/l'))
+  writeUser(home, { extraWrite: [{ dir: '~/cur', files: ['*'] }, { dir: '~/old/l', files: ['*.md'] }] })
+  const msg = configError(home)
+  assert.ok(msg.includes(`extraWrite: dir ~/old/l goes through ${home}/cur/${SHOWN}, which the sandbox can write`), msg)
+  assert.ok(!msg.includes(FORGED), msg)
+})
+
+test('the extraWrite dir overlapping the install shows LF as \\x0A', () => {
+  const home = tmpHome()
+  const src = path.join(home, 'src')
+  fs.mkdirSync(path.join(src, FORGED), { recursive: true })
+  fs.copyFileSync(path.join(srcDir, 'config.json'), path.join(src, 'config.json'))
+  fs.symlinkSync(path.join(src, FORGED), path.join(home, 'l'))
+  writeUser(home, { extraWrite: [{ dir: '~/l', files: ['*.md'] }] })
+  const msg = configError(home, { srcDir: src })
+  assert.ok(msg.includes(`local-sandbox is installed in ${src}, which overlaps ${src}/${SHOWN}, a place the sandbox can write`), msg)
+  assert.ok(!msg.includes(FORGED), msg)
+})
+
+test('historyErrors shows LF in the resolved dir as \\x0A', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'notes'))
+  fs.mkdirSync(path.join(home, FORGED))
+  fs.symlinkSync(path.join(home, FORGED), path.join(home, 'notes/sub'))
+  writeUser(home, { extraWrite: [{ dir: '~/notes/sub', files: ['*.md'] }] })
+  const { config } = loadConfig({ srcDir, home, env: {} })
+  fs.unlinkSync(path.join(home, 'notes/sub'))
+  fs.mkdirSync(path.join(home, 'notes/sub'))
+  const errors = historyErrors(config, { version: 1, extraWrite: [{ dir: path.join(home, 'notes'), files: ['*'] }] }, home)
+  assert.ok((errors[0] ?? '').includes(`was resolved to ${home}/${SHOWN}, not under`), errors[0])
+})

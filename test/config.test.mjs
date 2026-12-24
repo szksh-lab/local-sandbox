@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { extraWriteRules, loadConfig, mergeConfig, resolveExtraWrite, scanExtraWrite, staticErrors, targetsOverlap, userConfigPath } from '../lib/config.mjs'
+import { extraWriteRules, loadConfig, mergeConfig, resolveExtraWrite, scanExtraWrite, staticErrors, targetsOverlap, userConfigPath, writableRoots } from '../lib/config.mjs'
 import { ReplacedError } from '../lib/replace.mjs'
 
 const srcDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -188,6 +188,42 @@ test('scanExtraWrite skips a directory that became a file before it is entered',
     fs.writeFileSync(path.join(dir, 'x.md'), '')
   }
   assert.deepEqual(scanExtraWrite(config, () => {}, { hooks: { afterReaddir } }), [])
+})
+
+test('scanExtraWrite skips a dir that was a dangling or looping symlink at start', () => {
+  const home = tmpHome()
+  fs.symlinkSync(path.join(home, 'nowhere'), path.join(home, 'notes'))
+  fs.symlinkSync(path.join(home, 'loop'), path.join(home, 'loop'))
+  const config = resolveExtraWrite(
+    {
+      extraWrite: [
+        { dir: path.join(home, 'notes'), files: ['*.md'] },
+        { dir: path.join(home, 'loop/sub'), files: ['*.md'] },
+      ],
+    },
+    home,
+  )
+  assert.deepEqual(scanExtraWrite(config, () => {}), [])
+})
+
+test('scanExtraWrite does not remove a symlink replaced with a file after it was read', () => {
+  const home = tmpHome()
+  const dir = path.join(home, 'tasks')
+  fs.mkdirSync(dir)
+  fs.symlinkSync('/etc/hosts', path.join(dir, 'l.md'))
+  const afterReaddir = () => {
+    fs.unlinkSync(path.join(dir, 'l.md'))
+    fs.writeFileSync(path.join(dir, 'l.md'), 'keep')
+  }
+  scanExtraWrite(resolveExtraWrite({ extraWrite: [{ dir, files: ['*.md'] }] }, home), () => {}, { hooks: { afterReaddir } })
+  assert.equal(fs.readFileSync(path.join(dir, 'l.md'), 'utf8'), 'keep')
+})
+
+test('writableRoots uses the extraWrite dirs resolved at start', () => {
+  const home = tmpHome()
+  const config = { extraWrite: [{ dir: '/x', files: ['*.md'], realDir: '/resolved/at/start' }] }
+  assert.ok(writableRoots(config, home).includes('/resolved/at/start'))
+  assert.ok(!writableRoots(config, home).includes('/x'))
 })
 
 test('extraWriteRules and scanExtraWrite need the resolved dirs', () => {

@@ -89,6 +89,24 @@ esac
 config=$home/.config/local-sandbox/config.json
 mkdir -p "$(dirname "$config")"
 
+# caCerts: each certificate is in the sandbox's trust bundle once, or the curl
+# of macOS fails. The CA is given twice, with a standard root (the second of
+# the bundle: the first is srt's own CA).
+/usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/ca.key" -out "$tmp/ca.pem" -days 2 -subj "/CN=sbx smoke test" 2>/dev/null
+# shellcheck disable=SC2016
+certs='/BEGIN CERTIFICATE/ { s = ""; next } /END CERTIFICATE/ { print s; next } { s = s $0 }'
+# shellcheck disable=SC2016
+sbx /bin/bash -c 'cat "$CURL_CA_BUNDLE"' >"$tmp/bundle"
+awk '/BEGIN CERTIFICATE/ { n++ } n == 2' "$tmp/bundle" >"$tmp/root.pem"
+check "caCerts: a standard root to test with" 1 "$(grep -c 'BEGIN CERTIFICATE' "$tmp/root.pem")"
+printf '{"caCerts":[{"path":"%s"},{"path":"%s"},{"path":"%s"}]}\n' "$tmp/ca.pem" "$tmp/ca.pem" "$tmp/root.pem" >"$config"
+check "caCerts: curl" 200 "$(sbx /bin/bash -c "/usr/bin/$code https://registry.npmjs.org/zod 2>&1")"
+# shellcheck disable=SC2016
+sbx /bin/bash -c 'cat "$CURL_CA_BUNDLE"' >"$tmp/bundle2"
+check "caCerts: no duplicate" "" "$(awk "$certs" "$tmp/bundle2" | sort | uniq -d)"
+check "caCerts: the CA is added" 1 "$(awk "$certs" "$tmp/bundle2" | grep -cxF "$(awk "$certs" "$tmp/ca.pem")")"
+check "caCerts: nothing else is added" "$(($(grep -c 'BEGIN CERTIFICATE' "$tmp/bundle") + 1))" "$(grep -c 'BEGIN CERTIFICATE' "$tmp/bundle2")"
+
 # sclaude with a fake claude, and a fake token GitHub refuses (401, not the
 # 200 of a request without a token: the proxy added it).
 cat >"$tmp/claude" <<EOF

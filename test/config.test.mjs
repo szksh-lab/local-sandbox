@@ -4,7 +4,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { extraWriteRules, loadConfig, mergeConfig, scanExtraWrite, staticErrors, targetsOverlap, userConfigPath } from '../lib/config.mjs'
+import { extraWriteRules, loadConfig, mergeConfig, resolveExtraWrite, scanExtraWrite, staticErrors, targetsOverlap, userConfigPath } from '../lib/config.mjs'
+import { ReplacedError } from '../lib/replace.mjs'
 
 const srcDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -78,7 +79,9 @@ test('extraWrite dirs are resolved to their real paths', () => {
   const home = tmpHome()
   fs.mkdirSync(path.join(home, 'real/tasks'), { recursive: true })
   fs.symlinkSync(path.join(home, 'real'), path.join(home, 'link'))
-  const rules = extraWriteRules({ extraWrite: [{ dir: '~/link/tasks', files: ['*/*.md'] }] }, home)
+  const config = resolveExtraWrite({ extraWrite: [{ dir: '~/link/tasks', files: ['*/*.md'] }] }, home)
+  assert.equal(config.extraWrite[0].realDir, `${home}/real/tasks`)
+  const rules = extraWriteRules(config)
   assert.deepEqual(rules.allow, [`${home}/real/tasks/*/*.md`])
   assert.deepEqual(rules.deny, [`${home}/real/tasks/**/.*`])
 })
@@ -92,10 +95,105 @@ test('scanExtraWrite removes symlinks and reports wildcard names and matching di
   fs.symlinkSync('/etc', path.join(dir, 'link'))
   fs.symlinkSync('/etc/hosts', path.join(dir, 'a/l.md'))
   const warnings = []
-  const problems = scanExtraWrite({ extraWrite: [{ dir, files: ['*/*.md'] }] }, home, (m) => warnings.push(m))
+  const problems = scanExtraWrite(resolveExtraWrite({ extraWrite: [{ dir, files: ['*/*.md'] }] }, home), (m) => warnings.push(m))
   assert.equal(warnings.length, 2)
   assert.ok(!fs.existsSync(path.join(dir, 'link')) && !fs.existsSync(path.join(dir, 'a/l.md')))
   assert.deepEqual(problems.sort(), [`${dir}/a/b.md is a directory matching */*.md`, `${dir}/w* has *, ?, [ or ] in its name`])
+})
+
+const lexists = (p) => {
+  try {
+    fs.lstatSync(p)
+    return true
+  } catch {
+    return false
+  }
+}
+
+// dir/x.md is a directory when dir is read, and is replaced with a symlink to
+// an outside directory before the walk enters it.
+function swapSetup() {
+  const home = tmpHome()
+  const dir = path.join(home, 'tasks')
+  const outside = path.join(home, 'outside')
+  fs.mkdirSync(path.join(dir, 'x.md'), { recursive: true })
+  fs.mkdirSync(outside)
+  fs.symlinkSync('/etc/hosts', path.join(outside, 'keep.md'))
+  const config = resolveExtraWrite({ extraWrite: [{ dir, files: ['*/*.md'] }] }, home)
+  return { home, dir, outside, config }
+}
+
+test('scanExtraWrite does not follow a directory replaced after it was read', () => {
+  const { dir, outside, config } = swapSetup()
+  const afterReaddir = (abs) => {
+    if (abs !== dir) return
+    fs.rmdirSync(path.join(dir, 'x.md'))
+    fs.symlinkSync(outside, path.join(dir, 'x.md'))
+  }
+  assert.throws(() => scanExtraWrite(config, () => {}, { hooks: { afterReaddir } }), (e) => e instanceof ReplacedError && e.path === `${dir}/x.md`)
+  assert.ok(lexists(path.join(outside, 'keep.md')))
+})
+
+test('scanExtraWrite does not follow a directory replaced between its check and entering it', () => {
+  const { dir, outside, config } = swapSetup()
+  const beforeChdir = (name) => {
+    if (name !== 'x.md') return
+    fs.renameSync(path.join(dir, 'x.md'), path.join(dir, 'gone'))
+    fs.symlinkSync(outside, path.join(dir, 'x.md'))
+  }
+  assert.throws(() => scanExtraWrite(config, () => {}, { hooks: { beforeChdir } }), ReplacedError)
+  assert.ok(lexists(path.join(outside, 'keep.md')))
+})
+
+test('scanExtraWrite does not follow dir itself when it became a symlink after start', () => {
+  const { dir, outside, config } = swapSetup()
+  fs.rmSync(dir, { recursive: true })
+  fs.symlinkSync(outside, dir)
+  assert.throws(() => scanExtraWrite(config, () => {}), (e) => e instanceof ReplacedError && e.path === dir)
+  assert.ok(lexists(path.join(outside, 'keep.md')))
+})
+
+test('scanExtraWrite skips what is missing, is not a directory, or cannot be entered', () => {
+  const home = tmpHome()
+  const file = path.join(home, 'file')
+  fs.writeFileSync(file, '')
+  const locked = path.join(home, 'locked')
+  fs.mkdirSync(path.join(locked, 'a'), { recursive: true })
+  fs.symlinkSync('/etc/hosts', path.join(locked, 'a/l.md'))
+  fs.chmodSync(locked, 0o000)
+  try {
+    const config = resolveExtraWrite(
+      {
+        extraWrite: [
+          { dir: path.join(home, 'missing'), files: ['*/*.md'] },
+          { dir: file, files: ['*/*.md'] },
+          { dir: path.join(file, 'sub'), files: ['*.md'] },
+          { dir: locked, files: ['*/*.md'] },
+        ],
+      },
+      home,
+    )
+    assert.deepEqual(scanExtraWrite(config, () => {}), [])
+  } finally {
+    fs.chmodSync(locked, 0o700)
+  }
+  assert.ok(lexists(path.join(locked, 'a/l.md')))
+})
+
+test('scanExtraWrite skips a directory that became a file before it is entered', () => {
+  const { dir, config } = swapSetup()
+  const afterReaddir = (abs) => {
+    if (abs !== dir) return
+    fs.rmdirSync(path.join(dir, 'x.md'))
+    fs.writeFileSync(path.join(dir, 'x.md'), '')
+  }
+  assert.deepEqual(scanExtraWrite(config, () => {}, { hooks: { afterReaddir } }), [])
+})
+
+test('extraWriteRules and scanExtraWrite need the resolved dirs', () => {
+  const config = { extraWrite: [{ dir: '/x', files: ['*.md'] }] }
+  assert.throws(() => extraWriteRules(config), /not resolved/)
+  assert.throws(() => scanExtraWrite(config, () => {}), /not resolved/)
 })
 
 test('setEnv, claudeReadable and outerRepos are checked', () => {

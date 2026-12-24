@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
-import { ReplacedError, ensureDirAt, inRealDir, removeAt, replaceAt, replaceWith, splitRel } from '../lib/replace.mjs'
+import { ReplacedError, ensureDirAt, inExistingDir, inRealDir, removeAt, replaceAt, replaceWith, splitRel } from '../lib/replace.mjs'
 
 const tmpdir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'replace-test-'))
 const work = (d) => {
@@ -235,4 +235,45 @@ test('splitRel skips "." and refuses ".." and empty paths', () => {
   assert.deepEqual(splitRel('plugins/./cache'), { parents: ['plugins'], name: 'cache' })
   assert.deepEqual(splitRel('CLAUDE.md'), { parents: [], name: 'CLAUDE.md' })
   for (const bad of ['.', './.', '', 'a/../b', '..']) assert.throws(() => splitRel(bad))
+})
+
+test('inExistingDir enters existing directories and returns what fn returns', () => {
+  const d = fs.realpathSync(tmpdir())
+  fs.mkdirSync(path.join(d, 'a/b'), { recursive: true })
+  const back = process.cwd()
+  const got = inExistingDir(d, ['a', 'b'], (abs) => [abs, fs.realpathSync('.')])
+  assert.deepEqual(got, [path.join(d, 'a/b'), path.join(d, 'a/b')])
+  assert.equal(process.cwd(), back)
+})
+
+test('inExistingDir does not create, and skips what is missing or not a directory', () => {
+  const d = tmpdir()
+  fs.writeFileSync(path.join(d, 'f'), '')
+  let called = false
+  assert.equal(inExistingDir(d, ['missing', 'x'], () => (called = true)), undefined)
+  assert.equal(inExistingDir(d, ['f'], () => (called = true)), undefined)
+  assert.equal(called, false)
+  assert.deepEqual(fs.readdirSync(d), ['f'])
+})
+
+test('inExistingDir refuses a symlink step', () => {
+  const d = tmpdir()
+  fs.mkdirSync(path.join(d, 'target'))
+  fs.symlinkSync(path.join(d, 'target'), path.join(d, 'a'))
+  assert.throws(() => inExistingDir(d, ['a'], () => {}), (e) => e instanceof ReplacedError && e.path === path.join(d, 'a'))
+})
+
+test('inExistingDir notices a step replaced between its check and entering it', () => {
+  const d = tmpdir()
+  fs.mkdirSync(path.join(d, 'a'))
+  fs.mkdirSync(path.join(d, 'outside'))
+  const back = process.cwd()
+  const beforeChdir = () => {
+    fs.renameSync(path.join(d, 'a'), path.join(d, 'gone'))
+    fs.symlinkSync(path.join(d, 'outside'), path.join(d, 'a'))
+  }
+  let called = false
+  assert.throws(() => inExistingDir(d, ['a'], () => (called = true), { hooks: { beforeChdir } }), ReplacedError)
+  assert.equal(called, false)
+  assert.equal(process.cwd(), back)
 })

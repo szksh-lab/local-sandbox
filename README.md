@@ -292,7 +292,7 @@ scripts/build.sh
 scripts/smoke-test.sh
 ```
 
-- Run them outside the sandbox: a sandbox cannot start another. The code of the pull request then runs with your permissions, so read the diff first, above all if you do not trust the author
+- Run them outside the sandbox: a sandbox cannot start another. The code of the pull request then runs with your permissions, so read the diff first. If you do not trust the author, run them only after you have found nothing harmful in it
 - Renovate merges its updates without this, those of srt and Bun too. So run the same on the head of `main` before you release
 
 ### Release (maintainers)

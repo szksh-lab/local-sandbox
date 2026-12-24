@@ -19,11 +19,10 @@ jobs:
           aqua_version: v2.66.7
       - run: bun install --frozen-lockfile --ignore-scripts
       # The tests of SIGQUIT end Bun with a core dump of several GB (sparse).
-      # Ubuntu pipes it to a program, whatever `ulimit -c` is, which takes
-      # longer than the timeout of the tests.
-      - name: Do not pipe core dumps to a program
-        run: |
-          sysctl kernel.core_pattern
-          ulimit -c
+      # Ubuntu pipes it to systemd-coredump, even with `ulimit -c 0`, which takes
+      # longer than the timeout of the tests. So don't pipe it, and then don't
+      # write it either.
+      - run: |
           sudo sysctl -w kernel.core_pattern=core
-      - run: bun test
+          ulimit -c 0
+          bun test

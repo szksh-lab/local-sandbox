@@ -1,5 +1,5 @@
 ---
-# Test, build, and start real sandboxes from the built archive.
+# Test, build, and start real sandboxes from the built archives.
 name: build (workflow_call)
 on:
   workflow_call:
@@ -11,7 +11,7 @@ on:
         type: string
 permissions: {}
 jobs:
-  build:
+  macos:
     runs-on: macos-26 # arm64
     timeout-minutes: 20
     permissions:
@@ -29,6 +29,41 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
       - run: scripts/smoke-test.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-darwin_arm64
+          path: |
+            dist/*.tar.gz
+            dist/*.txt
+          compression-level: 0 # Already compressed
+
+  linux:
+    uses: ./.github/workflows/wc_build_linux.yaml
+    with:
+      version: ${{ inputs.version }}
+    permissions:
+      contents: read
+
+  # All the archives, only if every test passed.
+  collect:
+    needs: [macos, linux]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - name: Make one file of checksums
+        run: |
+          cd dist
+          cat local-sandbox_*_checksums.txt > checksums
+          rm local-sandbox_*_checksums.txt
+          mv checksums local-sandbox_checksums.txt
+          [ "$(wc -l < local-sandbox_checksums.txt)" = 3 ]
+          sha256sum --check --strict local-sandbox_checksums.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist

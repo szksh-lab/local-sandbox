@@ -6,7 +6,9 @@
 #
 # It finds them by the markers the launcher puts in the sandbox's profile
 # (libexec/sandbox-check), and the processes of
-# versions without markers by their environment (LOCAL_SANDBOX=1). See README.
+# versions without markers by their environment (LOCAL_SANDBOX=1). On Linux it
+# finds them as the descendants of the bubblewrap the launcher started. See
+# README.
 set -euo pipefail
 
 die() {
@@ -19,7 +21,7 @@ warn() {
 
 case ${1-} in
 -h | --help)
-  /usr/bin/sed -n '2,9p' "${BASH_SOURCE[0]}"
+  /usr/bin/sed -n '2,11p' "${BASH_SOURCE[0]}"
   exit 0
   ;;
 "") ;;
@@ -45,6 +47,79 @@ esac
 [ ! -d "$state" ] || state=$(cd "$state" && /bin/pwd -P)
 current=$(/bin/cat "$root/VERSION") || die "$root/VERSION is missing. Install the whole archive (see README)"
 [[ $current =~ $version_re ]] || die "$root/VERSION has an unexpected version"
+
+# Prints the rows (tab-separated pid, how it was found, version) with their
+# times and commands.
+show() {
+  local rows=() row pid info cmd
+  for row in "$@"; do
+    pid=${row%%$'\t'*}
+    # lstart is 24 characters wide in the C locale. ps escapes control
+    # characters in command.
+    info=$(LC_ALL=C /bin/ps -o lstart=,command= -p "$pid") || continue
+    cmd=${info:24}
+    cmd=${cmd#"${cmd%%[! ]*}"}
+    rows+=("$pid"$'\t'"${info:0:24}"$'\t'"${row#*$'\t'}"$'\t'"$cmd")
+  done
+
+  if [ ${#rows[@]} -eq 0 ]; then
+    echo "no sandbox processes"
+    return
+  fi
+  {
+    printf 'PID\tSTARTED\tFOUND_BY\tVERSION\tCOMMAND\n'
+    printf '%s\n' "${rows[@]}" | /usr/bin/sort -n
+  } | /usr/bin/awk -F '\t' '
+    # column(1) refuses long lines; the command is the last field, unpadded.
+    { for (i = 1; i <= 4; i++) { f[NR, i] = $i; if (length($i) > w[i]) w[i] = length($i) }; c[NR] = $5 }
+    END { for (r = 1; r <= NR; r++) { for (i = 1; i <= 4; i++) printf "%-*s  ", w[i], f[r, i]; print c[r] } }'
+}
+
+if [ "$(/usr/bin/uname -s)" = Linux ]; then
+  # The bubblewrap of each sandbox runs outside it, with the environment the
+  # launcher gave it, which the sandbox cannot change. All the processes of the
+  # sandbox are its descendants: a detached one becomes a child of the first
+  # process of the PID namespace.
+  roots=()
+  while read -r pid; do
+    [ -n "$pid" ] || continue
+    exe=$(/usr/bin/readlink "/proc/$pid/exe" 2>/dev/null) || continue
+    # The latter after an update of bubblewrap.
+    [ "$exe" = /usr/bin/bwrap ] || [ "$exe" = '/usr/bin/bwrap (deleted)' ] || continue
+    vars=$( { /usr/bin/tr '\0\n' '\n ' <"/proc/$pid/environ"; } 2>/dev/null) || continue
+    [[ $'\n'$vars$'\n' == *$'\nLOCAL_SANDBOX=1\n'* ]] || continue
+    version=unknown
+    if [[ $'\n'$vars$'\n' =~ $'\n'SBX_VERSION=([^$'\n']+)$'\n' ]] && [[ ${BASH_REMATCH[1]} =~ $version_re ]]; then
+      version=${BASH_REMATCH[0]//$'\n'/}
+    fi
+    [ "$version" != "$current" ] || version="$version (current)"
+    roots+=("$pid"$'\t'"$version")
+  done < <(/bin/ps -u "$(/usr/bin/id -u)" -o pid= | /usr/bin/tr -d ' ')
+  rows=()
+  if [ ${#roots[@]} -gt 0 ]; then
+    while IFS= read -r row; do
+      rows+=("$row")
+    done < <({ printf 'root\t%s\n' "${roots[@]}"; /bin/ps -e -o pid=,ppid=,comm= | /usr/bin/awk '{ print "ps\t" $1 "\t" $2 "\t" $3 }'; } | /usr/bin/awk -F '\t' '
+      $1 == "root" { version[$2] = $3; next }
+      { parent[$2] = $3; comm[$2] = $4 }
+      # The command, and all it starts, run below the seccomp helper
+      # (apply-seccomp), in a PID namespace of its own. What is between it and
+      # bubblewrap only sets the sandbox up and relays the network.
+      END {
+        for (p in parent) {
+          top = ""
+          below = 0
+          for (q = parent[p]; q in parent && q > 1; q = parent[q]) {
+            if (q in version) top = q
+            if (comm[q] == "apply-seccomp") below = 1
+          }
+          if (top != "" && below) print p "\ttree\t" version[top]
+        }
+      }')
+  fi
+  show ${rows[@]+"${rows[@]}"}
+  exit 0
+fi
 
 helper="$root/libexec/sandbox-check"
 [ -f "$helper" ] && [ ! -L "$helper" ] && [ -x "$helper" ] || helper=
@@ -143,25 +218,4 @@ for pid in ${unchecked[@]+"${unchecked[@]}"}; do
   warn "could not check whether pid $pid is in a sandbox"
 done
 
-rows=()
-for row in ${found[@]+"${found[@]}"}; do
-  pid=${row%%$'\t'*}
-  # lstart is 24 characters wide in the C locale. ps escapes control
-  # characters in command.
-  info=$(LC_ALL=C /bin/ps -o lstart=,command= -p "$pid") || continue
-  cmd=${info:24}
-  cmd=${cmd#"${cmd%%[! ]*}"}
-  rows+=("$pid"$'\t'"${info:0:24}"$'\t'"${row#*$'\t'}"$'\t'"$cmd")
-done
-
-if [ ${#rows[@]} -eq 0 ]; then
-  echo "no sandbox processes"
-  exit 0
-fi
-{
-  printf 'PID\tSTARTED\tFOUND_BY\tVERSION\tCOMMAND\n'
-  printf '%s\n' "${rows[@]}" | /usr/bin/sort -n
-} | /usr/bin/awk -F '\t' '
-  # column(1) refuses long lines; the command is the last field, unpadded.
-  { for (i = 1; i <= 4; i++) { f[NR, i] = $i; if (length($i) > w[i]) w[i] = length($i) }; c[NR] = $5 }
-  END { for (r = 1; r <= NR; r++) { for (i = 1; i <= 4; i++) printf "%-*s  ", w[i], f[r, i]; print c[r] } }'
+show ${found[@]+"${found[@]}"}

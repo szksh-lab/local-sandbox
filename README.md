@@ -43,10 +43,12 @@ See "Remaining risks" for details.
 - Installing tools: claude, gh, git and so on
 - Installing and updating local-sandbox itself in a place the sandbox cannot write, and deciding which version to trust (see "Install and update")
 - Work outside the sandbox: cloning into the outside repos, merging, docker and so on
-- Linux and Windows (macOS only)
+- Windows, Intel Macs, and Linux distributions other than Ubuntu
 - Signing other than gpg (`gpg.format=ssh` and so on)
 
 ## Overview
+
+This describes macOS. What is different on Linux is in "Linux".
 
 - The launcher's proxy, running outside the sandbox, adds GitHub tokens and the credentials of the APIs you configure (`inject`) to requests. The values come from commands you configure, run outside the sandbox. No real credential is passed into the sandbox; where a client refuses to start without one, a non-secret placeholder is passed (`placeholderEnv`) and the proxy replaces it
 - Credential files of gh, AWS and others (`denyRead`), the records in `~/.claude`, and the keychain files cannot be read from inside the sandbox
@@ -253,7 +255,7 @@ Entries containing `.local/share/local-sandbox`, and entries where `/tmp/claude`
 
 ## Install and update
 
-local-sandbox is released as an archive for macOS on Apple silicon. It holds the launcher as an executable (with the [Bun](https://bun.com/) runtime and srt in it), the scripts used in the sandbox and the default settings. You need no clone, Node.js or Bun.
+local-sandbox is released as archives for macOS on Apple silicon and for Linux (x64 and arm64; see "Linux" for what it needs first). An archive holds the launcher as an executable (with the [Bun](https://bun.com/) runtime and srt in it), the scripts used in the sandbox and the default settings. You need no clone, Node.js or Bun.
 
 The launcher handles your credentials outside the sandbox, so verify the archive before you extract it, and extract it in a place the sandbox cannot write.
 
@@ -264,7 +266,7 @@ The launcher handles your credentials outside the sandbox, so verify the archive
   set -eu
   version=v0.1.0
   dir=~/.local/lib/local-sandbox/$version
-  archive=local-sandbox_darwin_arm64.tar.gz
+  archive=local-sandbox_darwin_arm64.tar.gz # Linux: local-sandbox_linux_amd64.tar.gz or local-sandbox_linux_arm64.tar.gz
   tmp=$(mktemp -d)
   gh release download "$version" -R szksh-lab/local-sandbox -p "$archive" -D "$tmp"
   gh attestation verify "$tmp/$archive" \
@@ -275,7 +277,7 @@ The launcher handles your credentials outside the sandbox, so verify the archive
   mkdir -p "$dir" ~/.local/bin
   tar -xzf "$tmp/$archive" -C "$dir" --strip-components 1
   rm -rf "$tmp"
-  for c in sclaude sbx sbx-ps; do ln -sfh "$dir/bin/$c" ~/.local/bin/$c; done
+  for c in sclaude sbx sbx-ps; do ln -sfn "$dir/bin/$c" ~/.local/bin/$c; done
 )
 ```
 
@@ -301,7 +303,7 @@ If the `dir` of an `extraWrite` entry contains the install directory, change one
 
 ### Test (maintainers)
 
-The CI of pull requests runs on Linux, because GitHub's macOS runners are often not available. It lints, and runs only the unit tests that need no macOS: it does not build the archive or start a sandbox, and it does not check that you did. Run everything on a Mac with Apple silicon before you merge a pull request, except one that changes only documents. Merge the latest `main` into its branch first:
+The CI of pull requests runs on Linux, because GitHub's macOS runners are often not available. It lints, runs the unit tests, builds the Linux archives and starts real sandboxes from them (`scripts/smoke-test.sh`) on each supported version of Ubuntu and CPU. It tests nothing of macOS, and it does not check that you did. Run everything on a Mac with Apple silicon before you merge a pull request, except one that changes only documents. Merge the latest `main` into its branch first:
 
 ```sh
 bun install --frozen-lockfile --ignore-scripts
@@ -310,6 +312,7 @@ scripts/build.sh
 scripts/smoke-test.sh
 ```
 
+- On Linux, run `scripts/build-pty.sh` before `bun test` (it needs `g++`), and have what "Linux" lists, `expect` and `python3`
 - Run them outside the sandbox: a sandbox cannot start another. The code of the pull request then runs with your permissions, so read the diff first. If you do not trust the author, run them only after you have found nothing harmful in it
 - Renovate merges its updates without this, those of srt and Bun too. So run the same on the head of `main` before you release
 
@@ -324,7 +327,7 @@ git push origin v0.1.0
 gh workflow run release.yaml --ref main -f version=v0.1.0
 ```
 
-It fails if the tag is not of the head of `main`. It tests, builds, attests and publishes a prerelease. It runs on a macOS runner: if none takes the job, re-run the failed job. Pushing a tag alone releases nothing.
+It fails if the tag is not of the head of `main`. It tests, builds, attests and publishes a prerelease. It publishes only if the tests of macOS and of every Linux archive pass. One job runs on a macOS runner: if none takes the job, re-run the failed job. Pushing a tag alone releases nothing.
 
 Users trust what is built from `main`, so check what was merged before you release. The proxy refuses pushes to `main` and merges through REST from the sandbox, but not merges through GraphQL (see "Remaining risks"): unless `main` requires an approval, code in a sandbox with a token for this repository can merge a pull request.
 
@@ -337,6 +340,8 @@ GitHub does not read `bun.lock`, so the `dependency_submission` workflow sends t
 - GitHub disables the workflow after 60 days without activity in the repository. Enable it again with `gh workflow enable dependency_submission.yaml`
 
 ## Processes in the sandbox (`sbx-ps`)
+
+This describes macOS. On Linux only the table is the same (see "Linux").
 
 `sbx-ps` lists your processes in local-sandbox's sandboxes, running or left after `sclaude` / `sbx` exited (detached with `setsid`, for one). The launcher ends the processes of a sandbox when `sclaude` / `sbx` exits (see "Overview"), so use it when the launcher warned that some may still run, when the launcher itself was killed, and after an update (processes of versions without the cleanup process). Run it outside the sandbox; inside it refuses with exit code 1.
 
@@ -367,6 +372,70 @@ After an update, run `sbx-ps`, end the rows that are neither `(current)` nor `(c
 
 - Between versions with markers: if `sbx-ps` prints none of the warnings (no helper, no marker files, pids it could not check), and no row lacks `(current)`, no process of an old version with markers is left (unless it evades `sbx-ps` as described above)
 - Processes of versions without markers (before `sbx-ps`) are found only by their environment, so the check above cannot rule them out. To be sure, restart the Mac once after the first update to a version with markers
+
+## Linux
+
+It works on Ubuntu 24.04 and 26.04, on x64 (with AVX2, which Bun needs) and arm64. Other distributions, WSL2 and containers are not tested. srt confines the sandbox with [bubblewrap](https://github.com/containers/bubblewrap) (namespaces and mounts) and seccomp instead of Seatbelt.
+
+### What it needs
+
+Install the tools. They are used from `/usr/bin` only, not from PATH:
+
+```sh
+sudo apt-get install -y bubblewrap socat ripgrep
+```
+
+By default, Ubuntu does not let programs without privileges make the namespaces a sandbox needs. Allow it for `/usr/bin/bwrap`, once:
+
+<!-- The CI runs this block. -->
+```sh
+sudo tee /etc/apparmor.d/local-sandbox-bwrap >/dev/null <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile local-sandbox-bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+}
+EOF
+# Ubuntu 26.04 has a profile of its own for bwrap, which refuses what the sandbox needs.
+if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
+  sudo ln -sf /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
+  sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict || true
+fi
+sudo apparmor_parser -r /etc/apparmor.d/local-sandbox-bwrap
+```
+
+- `kernel.apparmor_restrict_unprivileged_userns` can stay on
+- Landlock, which Ubuntu's kernels have on by default, is needed too
+- This weakens a protection of the whole machine: any program can then get a user namespace with privileges in it through `bwrap`, which makes more of the kernel reachable for an attack. Ubuntu restricts them for that reason
+- local-sandbox never changes these settings. If something is missing, `sclaude` and `sbx` say what and exit with 1; they never run the command without a sandbox. They refuse to run as root
+
+### What is different
+
+- What `denyRead` lists is hidden: it looks missing or empty. Also hidden by default are `~/.local/share/keyrings`, `/run/user`, `/media`, and the startup files of bash (`~/.bashrc`, `~/.bash_profile`, `~/.bash_login`, `~/.profile`), which would change the sandbox's PATH
+  - The sandbox sees the entries the home directory, and every directory that contains a path to hide or a place the sandbox writes (`~/.config`, `~/.local/share` and so on), had when it started. What is made directly in them later is not seen, and of a file replaced there the old contents are seen, until you start again. Below other directories (`~/repos`) changes are seen at once
+  - This keeps a path in the home directory hidden also when it is made or replaced later. Outside the home directory (or where a symlink in `denyRead` leads there) only what is there at the start is hidden: if it is replaced while the sandbox runs, or made, the sandbox can read it, and the launcher warns. `/run/user` and `/media` belong to root, so that they are not replaced
+  - Each of those entries takes a mount, of which there can be about 3000. If there are more, the launcher refuses to start and names the directories
+  - `denyRead` takes paths, not patterns
+  - It refuses to start in a directory that is hidden (below `/media`, for one)
+- Files given as stdin, stdout and stderr (`sbx cmd <in >out`) are relayed through pipes, because the sandbox could open them again and write the input, or read what the output file had. The command cannot seek in them. If a file cannot be written (a full disk), `sbx` says so, and exits with 1 if the command succeeded. What the command left in the pipe of the input can still be read from the file by the next command (`while read -r l; do sbx ...; done <list`). A directory is refused
+- Terminals can be opened in the sandbox (`script`, tests using a pty). They are its own. In pty mode `tty` prints `/dev/console`
+- localhost is the sandbox's own: a server started in the sandbox can be reached from the same sandbox, and nothing outside can be reached or reaches in
+- Unix sockets cannot be used (ssh-agent, docker, D-Bus), nor can the kernel's keyrings
+- Processes of the sandbox do not see others. When the command ends, or the launcher is killed, the kernel ends them all: there is no cleanup process, and nothing is left for `sbx-ps` to find. `FOUND_BY` of `sbx-ps` is `tree`: a descendant of the `bwrap` the launcher started
+- What is mounted outside while the sandbox runs (sshfs, a disk) is not seen in it until you start again
+- gpg cannot ask for a passphrase in the terminal while the sandbox uses it (`GPG_TTY` is ignored in pty mode): the sandbox would get some of the keys. Signing works if gpg-agent has the passphrase already (sign something outside first), or with a graphical pinentry
+- When the records of `aqua policy allow` changed outside, starting a sandbox takes them away from the sandboxes already running. Start those again
+- `SHELL` in the sandbox is zsh if `/bin/zsh` exists, else bash
+- `env`, `claudeEnv`, `setEnv` and `placeholderEnv` cannot have names starting with `LD_`, or `GLIBC_TUNABLES`
+- `mcpOAuth` opens the browser with `xdg-open`. Where there is none, open the URL it prints
+- `extraWrite` is not supported: `sclaude` and `sbx` refuse to start with it
+- `mcpOAuthCallbackPort` is not supported: with `keepAuthorization` the launcher warns, and Claude Code in the sandbox cannot receive the redirect. Use `mcpOAuth`
+
+Remaining risks on Linux only:
+
+- Named pipes outside that the sandbox sees (in `/tmp`, for one) can be read, which takes what was written for another reader. They cannot be written
+- The files of srt for one start are in `/tmp/local-sandbox-<pid>-<random>/` and can be read in every sandbox of yours, with the key of the CA the proxy uses for that sandbox. No other sandbox trusts that CA
 
 ## Configuration
 
@@ -403,9 +472,9 @@ Arrays in your file are appended to the defaults (you cannot remove a default en
 | `trustSandboxRepos` | replaced | If true, the sandbox's repos are trusted in the settings of Claude Code in the sandbox, and the confirmation of `--add-dir` of `sclaude` is not shown (default false). Claude Code passes the trust of a parent directory down, so every repository cloned in the sandbox opens without the trust confirmation, and its hooks, MCP servers and skills run in the sandbox without confirmation and can use the GitHub token the sandbox can use (added by the proxy). No code runs outside. If you set it to true, look at `.claude/` and `.mcp.json` before opening an untrusted repository (someone else's PR, for example) |
 | `env`, `claudeEnv` | appended | Names of environment variables passed into the sandbox (non-empty strings; `claudeEnv` only for `sclaude`). They also reach the bash that runs srt's command outside the sandbox, so names that change its behaviour are refused (a start error): names not in the form of a plain variable name (exported functions such as `BASH_FUNC_env%%`), names starting with `BASH`, `ENV`, `SHELLOPTS`, `PS4`, `POSIXLY_CORRECT`, `CDPATH`, `GLOBIGNORE`, `IFS` |
 | `mcpOAuth` | appended | HTTP MCP servers authenticated with OAuth whose tokens the launcher keeps and the proxy adds: `[{"url": "https://..."}]` (see "MCP servers"). `sclaude` only |
-| `mcpOAuthCallbackPort` | replaced | The port for the MCP OAuth redirect of Claude Code in the sandbox, for servers not in `mcpOAuth` (see "MCP servers"). Opened only when a `writeAllow` entry has `keepAuthorization`. `null` opens no port |
+| `mcpOAuthCallbackPort` | replaced | The port for the MCP OAuth redirect of Claude Code in the sandbox, for servers not in `mcpOAuth` (see "MCP servers"). Opened only when a `writeAllow` entry has `keepAuthorization`. `null` opens no port. Not supported on Linux |
 | `outerRepos` | replaced | The outside repositories, where memory is copied from for `sclaude -C` and the only places the launcher runs git (default empty). They cannot be in or contain a place the sandbox can write |
-| `extraWrite` | replaced | Files outside the sandbox's own places the sandbox can write: `[{"dir": "...", "files": ["*/*.md"]}]`. `dir` is an absolute path, resolved to its real path at start; it cannot have `*?[]` or a segment starting with `.`, or be in a git dir or the launcher's and the sandbox's directories. `files` are patterns relative to `dir`, where `*` matches within a segment; `**`, `?`, `[]`, `..` and segments starting with `.` are refused. Files whose names start with `.` (and anything under such directories) are never writable. At start and exit the launcher removes symlinks on the way of the patterns, and refuses to start if an entry has `*?[]` in its name or a directory matches the last segment (srt would then allow everything below it). The real path of `dir` is decided at start and used at exit too; directories that are missing or cannot be entered are skipped. It refuses to start if the way to `dir` (following symlinks, and whether or not the steps exist) goes through a place the sandbox can write: a path matching a pattern of an `extraWrite` entry (or below it), or the sandbox's directories (`~/.local/share/local-sandbox/`, `/tmp/claude`, `~/.claude/debug`, `~/.npm/_logs`). Letter case is not told apart. For example `~/notes` with `*.md` and `~/notes/x.md` are refused together, because the sandbox could make `~/notes/x.md` a symlink to anywhere; `~/notes` with `*.md` and `~/notes/tasks` are fine. It also refuses to start if the way goes through `/System/Volumes/Data`, the data volume's other name of `/Users`, `/private` and others that the checks by path cannot tell apart: write the paths (and the symlinks on the way) as `/Users/...`. Places with no other name, such as `/home` (a symlink to `/System/Volumes/Data/home`), cannot be used. The entries of earlier starts are checked too: at every start the launcher adds the real `dir` and `files` of each entry to `~/.local/state/local-sandbox/extra-write-history.json` (never removed, as processes left from those starts may still write with the old profile), and refuses to start if the way to `dir` goes through a symlink in a place a recorded entry let the sandbox write, or if the real path decided at start is not below such a place on the way (it was replaced since, or the way goes back out of it with `..` in an absolute `dir`; `..` in a `~/` dir is joined as text first). For example, after `~/notes` with `*` is removed and `~/notes/sub` is added, the start fails if `~/notes/sub` is a symlink. Remove such a symlink if you did not make it, or write the real path it points to as `dir` if you did. Only starts since this check are recorded, and the record is matched by path: after moving or copying a directory that was an `extraWrite` place (`mv`, `cp -a`, sync tools), check the symlinks in it yourself. Removing the record file forgets the earlier entries. If the file cannot be read, used or written, the launcher refuses to start. The places a recorded entry let the sandbox write are also places the sandbox can write for the other checks (`command` of values, gpg, `claudePath`, `caCerts` paths, your config file, the git config files of signing, the install directory), regular files included: a start refused for such a place says which entry let the sandbox write it |
+| `extraWrite` | replaced | Not supported on Linux. Files outside the sandbox's own places the sandbox can write: `[{"dir": "...", "files": ["*/*.md"]}]`. `dir` is an absolute path, resolved to its real path at start; it cannot have `*?[]` or a segment starting with `.`, or be in a git dir or the launcher's and the sandbox's directories. `files` are patterns relative to `dir`, where `*` matches within a segment; `**`, `?`, `[]`, `..` and segments starting with `.` are refused. Files whose names start with `.` (and anything under such directories) are never writable. At start and exit the launcher removes symlinks on the way of the patterns, and refuses to start if an entry has `*?[]` in its name or a directory matches the last segment (srt would then allow everything below it). The real path of `dir` is decided at start and used at exit too; directories that are missing or cannot be entered are skipped. It refuses to start if the way to `dir` (following symlinks, and whether or not the steps exist) goes through a place the sandbox can write: a path matching a pattern of an `extraWrite` entry (or below it), or the sandbox's directories (`~/.local/share/local-sandbox/`, `/tmp/claude`, `~/.claude/debug`, `~/.npm/_logs`). Letter case is not told apart. For example `~/notes` with `*.md` and `~/notes/x.md` are refused together, because the sandbox could make `~/notes/x.md` a symlink to anywhere; `~/notes` with `*.md` and `~/notes/tasks` are fine. It also refuses to start if the way goes through `/System/Volumes/Data`, the data volume's other name of `/Users`, `/private` and others that the checks by path cannot tell apart: write the paths (and the symlinks on the way) as `/Users/...`. Places with no other name, such as `/home` (a symlink to `/System/Volumes/Data/home`), cannot be used. The entries of earlier starts are checked too: at every start the launcher adds the real `dir` and `files` of each entry to `~/.local/state/local-sandbox/extra-write-history.json` (never removed, as processes left from those starts may still write with the old profile), and refuses to start if the way to `dir` goes through a symlink in a place a recorded entry let the sandbox write, or if the real path decided at start is not below such a place on the way (it was replaced since, or the way goes back out of it with `..` in an absolute `dir`; `..` in a `~/` dir is joined as text first). For example, after `~/notes` with `*` is removed and `~/notes/sub` is added, the start fails if `~/notes/sub` is a symlink. Remove such a symlink if you did not make it, or write the real path it points to as `dir` if you did. Only starts since this check are recorded, and the record is matched by path: after moving or copying a directory that was an `extraWrite` place (`mv`, `cp -a`, sync tools), check the symlinks in it yourself. Removing the record file forgets the earlier entries. If the file cannot be read, used or written, the launcher refuses to start. The places a recorded entry let the sandbox write are also places the sandbox can write for the other checks (`command` of values, gpg, `claudePath`, `caCerts` paths, your config file, the git config files of signing, the install directory), regular files included: a start refused for such a place says which entry let the sandbox write it |
 | `setEnv` | replaced | Environment variables set in the sandbox, as `{"NAME": "value"}`. `{SBX_REPOS}` in values is replaced with the sandbox's repos. The names refused for `env` and names starting with `SBX_` are refused. The launcher's own variables win. `setEnv` overrides the default `GHQ_ROOT` (see "The sandbox's repos"), and `env` overrides `setEnv` |
 | `claudeSystemPrompt` | replaced | Text appended to the guide `sclaude` gives Claude Code in the sandbox. `{SBX_REPOS}` is replaced with the sandbox's repos |
 
@@ -473,7 +542,19 @@ An example for an API gateway that takes the claude.ai login of Claude Code outs
 }
 ```
 
-The launcher never refreshes the claude.ai token; it reads the keychain again when the token is about to expire. If it expires while you are not using Claude Code outside, start `claude` outside to refresh it.
+On Linux Claude Code keeps the login in a file, which `denyRead` hides from the sandbox. Use this `value` instead (not verified with a real login):
+
+```json
+{
+  "command": ["/bin/sh", "-c", "exec cat ~/.claude/.credentials.json"],
+  "format": "json",
+  "tokenField": "claudeAiOauth.accessToken",
+  "expiresField": "claudeAiOauth.expiresAt",
+  "hint": "start claude outside the sandbox to log in again"
+}
+```
+
+The launcher never refreshes the claude.ai token; it reads the keychain (or the file) again when the token is about to expire. If it expires while you are not using Claude Code outside, start `claude` outside to refresh it.
 
 ## Tools
 
@@ -545,6 +626,8 @@ For HTTP MCP servers on other hosts, you can instead add them to `writeAllow` wi
 - Without `keepAuthorization` entries, the port is closed even if `mcpOAuthCallbackPort` is set (the launcher log says so). Set it to `null` to keep it closed with `keepAuthorization` entries too
 
 ## Remaining risks
+
+Those of Linux only are in "Linux".
 
 The main ones:
 

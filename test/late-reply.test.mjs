@@ -112,7 +112,7 @@ function run(script, { lateReplies = true, foreground = true } = {}) {
   return { stdin, stdout, term, relay, child }
 }
 
-const darwin = { skip: process.platform !== 'darwin' }
+const pty = { skip: !fs.existsSync(nativePath(srcDir)) && 'needs the native module of node-pty (on Linux scripts/build-pty.sh builds it)' }
 const answer = (stdin, s) => stdin.emit('data', b(s))
 const settled = async (p) => {
   let done = false
@@ -121,7 +121,7 @@ const settled = async (p) => {
   return done
 }
 
-test('after the command ends, confirm drops the input until the answers catch up with the queries', darwin, async () => {
+test('after the command ends, confirm drops the input until the answers catch up with the queries', pty, async () => {
   const { stdin, stdout, relay, child } = run("printf 'x\\033[5ny'")
   relay.start()
   await exitOf(child)
@@ -145,7 +145,7 @@ test('after the command ends, confirm drops the input until the answers catch up
   assert.deepEqual(stdin.raw, [false, true, false])
 })
 
-test('confirm gives up after the time limit, and the counts start over', darwin, async () => {
+test('confirm gives up after the time limit, and the counts start over', pty, async () => {
   const { stdin, relay, child } = run("printf '\\033[5n'")
   relay.start()
   await exitOf(child)
@@ -163,7 +163,7 @@ test('confirm gives up after the time limit, and the counts start over', darwin,
   relay.stopInput('exit')
 })
 
-test('confirm ends at once when the terminal input ends', darwin, async () => {
+test('confirm ends at once when the terminal input ends', pty, async () => {
   const { stdin, relay, child } = run('true')
   relay.start()
   await exitOf(child)
@@ -178,7 +178,7 @@ test('confirm ends at once when the terminal input ends', darwin, async () => {
   assert.ok(Date.now() - t < 1000)
 })
 
-test('answers read before the queries are not counted', darwin, async () => {
+test('answers read before the queries are not counted', pty, async () => {
   const { stdin, relay, child } = run("sleep 0.3; printf '\\033[5n'")
   relay.start()
   // An old answer in the terminal's input (to something written before).
@@ -195,7 +195,7 @@ test('answers read before the queries are not counted', darwin, async () => {
   relay.stopInput('exit')
 })
 
-test('the queries the launcher notes are waited for', darwin, async () => {
+test('the queries the launcher notes are waited for', pty, async () => {
   const { stdin, relay, child } = run('true')
   relay.start()
   await exitOf(child)
@@ -211,7 +211,7 @@ test('the queries the launcher notes are waited for', darwin, async () => {
   relay.stopInput('exit')
 })
 
-test('confirm reads the input again when it ended suspended in the foreground', darwin, async () => {
+test('confirm reads the input again when it ended suspended in the foreground', pty, async () => {
   const { stdin, relay, child } = run("sleep 0.2; printf '\\033[5n'")
   relay.start()
   relay.suspend()
@@ -231,7 +231,7 @@ test('confirm reads the input again when it ended suspended in the foreground', 
   assert.equal(stdin.raw.at(-1), false)
 })
 
-test('a suspended input is not read in the background', darwin, async () => {
+test('a suspended input is not read in the background', pty, async () => {
   const { stdin, term, relay, child } = run('true')
   relay.start()
   term.foreground = false
@@ -245,7 +245,7 @@ test('a suspended input is not read in the background', darwin, async () => {
   assert.equal(stdin.paused, true)
 })
 
-test('without lateReplies nothing is written and the input stops at the end of the pty', darwin, async () => {
+test('without lateReplies nothing is written and the input stops at the end of the pty', pty, async () => {
   const { stdin, stdout, relay, child } = run("printf '\\033[5n'", { lateReplies: false })
   relay.start()
   await exitOf(child)
@@ -258,7 +258,7 @@ test('without lateReplies nothing is written and the input stops at the end of t
   assert.equal(stdout.bytes().length, before)
 })
 
-test('discard reads the input even when it was paused for a full queue', darwin, async () => {
+test('discard reads the input even when it was paused for a full queue', pty, async () => {
   const { stdin, relay, child } = run('sleep 5')
   relay.start()
   await sleep(50)
@@ -274,7 +274,7 @@ test('discard reads the input even when it was paused for a full queue', darwin,
   relay.stopInput('exit')
 })
 
-test('holdOutput keeps the output of the pty from the terminal until releaseOutput', darwin, async () => {
+test('holdOutput keeps the output of the pty from the terminal until releaseOutput', pty, async () => {
   const { stdout, relay, child } = run('while :; do printf x; /bin/sleep 0.01; done')
   relay.start()
   await sleep(100)
@@ -295,7 +295,7 @@ test('holdOutput keeps the output of the pty from the terminal until releaseOutp
   await relay.close()
 })
 
-test('a key relayed after the command ended does not stop the check', darwin, async () => {
+test('a key relayed after the command ended does not stop the check', pty, async () => {
   const { stdin, stdout, relay, child } = run("printf '\\033[5n'")
   const exited = exitOf(child)
   relay.start()
@@ -314,7 +314,7 @@ test('a key relayed after the command ended does not stop the check', darwin, as
   relay.stopInput('exit')
 })
 
-test('a relay closed before it started does not read the input', darwin, async () => {
+test('a relay closed before it started does not read the input', pty, async () => {
   const native = loadNative(nativePath(srcDir))
   const pty = openPty(native, { cols: 90, rows: 25 })
   const stdin = new FakeInput()
@@ -327,7 +327,7 @@ test('a relay closed before it started does not read the input', darwin, async (
   assert.equal((await relay.confirm()).skipped, 'not started')
 })
 
-test('the CAN of the query ends a sequence left open in the count too', darwin, async () => {
+test('the CAN of the query ends a sequence left open in the count too', pty, async () => {
   const { stdin, relay, child } = run('true')
   relay.start()
   await exitOf(child)

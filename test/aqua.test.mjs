@@ -52,6 +52,24 @@ test('copies the outside records and keeps the records of the sandbox repos', ()
   assert.equal(read(record(opts.sbxAquaRoot, outer)), 'outer2')
 })
 
+test('leaves the records in place when nothing changed outside', () => {
+  const { share, host, opts } = setup()
+  write(path.join(host, '/x/aqua-policy.yaml'), 'x')
+  // Of the sandbox's repos: not copied, and no difference.
+  write(path.join(host, share, 'repos/aqua-policy.yaml'), 'outside')
+  prepareAquaRoot(opts)
+  const ino = () => fs.statSync(path.join(opts.policiesDir, 'x')).ino
+  const first = ino()
+  write(path.join(opts.ownDir, 'aqua-policy.yaml'), 'own')
+  prepareAquaRoot(opts)
+  assert.equal(ino(), first)
+  write(path.join(host, '/x/aqua-policy.yaml'), 'y')
+  prepareAquaRoot(opts)
+  assert.notEqual(ino(), first)
+  assert.equal(read(path.join(opts.policiesDir, 'x/aqua-policy.yaml')), 'y')
+  assert.equal(read(path.join(opts.ownDir, 'aqua-policy.yaml')), 'own')
+})
+
 test('removes the outside records gone from the outside', () => {
   const { host, opts } = setup()
   write(path.join(host, '/x/aqua-policy.yaml'), 'x')

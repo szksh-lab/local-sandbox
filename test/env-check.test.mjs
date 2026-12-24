@@ -31,3 +31,9 @@ test('the current config.json has no forbidden names', () => {
   const config = JSON.parse(fs.readFileSync(configPath, 'utf8'))
   for (const key of ['env', 'claudeEnv']) assert.deepEqual(forbiddenEnvNames(config[key] ?? []), [], key)
 })
+
+test('rejects the names the dynamic loader reads on Linux', () => {
+  const names = ['LD_PRELOAD', 'LD_LIBRARY_PATH', 'GLIBC_TUNABLES']
+  assert.deepEqual(forbiddenEnvNames([...names, 'LDFLAGS'], 'linux'), names)
+  assert.deepEqual(forbiddenEnvNames(names, 'darwin'), [])
+})

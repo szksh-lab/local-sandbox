@@ -11,6 +11,10 @@ fi
 export PATH=$SBX_PATH
 unset SBX_PATH
 
+# On Linux srt passes the password of the proxy on the command line of ssh, which
+# other users can read. SSH remotes do not work in the sandbox anyway.
+[[ ${GIT_SSH_COMMAND:-} != *proxyauth=* ]] || unset GIT_SSH_COMMAND
+
 lib_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 
 # Append to GIT_CONFIG_* (srt may already use them).

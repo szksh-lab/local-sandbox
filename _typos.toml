@@ -1,0 +1,3 @@
+[default.extend-words]
+# Parts of file names in the tests, not typos
+caf = "caf" # caf\u00e9

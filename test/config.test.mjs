@@ -3,8 +3,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { extraWriteRules, loadConfig, mergeConfig, oauthCallbackPort, placesOf, resolveExtraWrite, scanExtraWrite, staticErrors, targetsOverlap, userConfigPath, writableRoots } from '../lib/config.mjs'
+import { EMPTY_HISTORY, extraWriteRules, historyErrors, historyPath, installHistoryErrors, loadConfig, mergeConfig, mergeHistory, oauthCallbackPort, parseHistory, placesOf, resolveExtraWrite, scanExtraWrite, staticErrors, targetsOverlap, userConfigPath, withHistory, writablePlace, writablePlaceError, writablePlaces, writableRoots } from '../lib/config.mjs'
 import { ReplacedError } from '../lib/replace.mjs'
+import { filteredPath } from '../lib/values.mjs'
 import { makeTmpdir } from './tmpdir.mjs'
 
 const srcDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -188,6 +189,9 @@ test('extraWrite dirs going through the sandbox directories fail', () => {
   fs.symlinkSync(path.join(home2, '.claude/debug/x'), path.join(home2, 'link'))
   writeUser(home2, { extraWrite: [{ dir: '~/link', files: ['*'] }] })
   assert.throws(() => loadConfig({ srcDir, home: home2, env: {} }), /goes through .*\.claude\/debug, which the sandbox can write \(the sandbox's directories\)/)
+  // When the target exists, its real path is in the sandbox's directories.
+  fs.mkdirSync(path.join(home2, '.claude/debug/x'))
+  assert.throws(() => loadConfig({ srcDir, home: home2, env: {} }), (e) => e.message.includes('has a segment starting with "."') && e.message.includes("is in the sandbox's or the launcher's directories") && !e.message.includes('goes through'))
   // A real path in the sandbox directories gets only the old message.
   const home3 = tmpHome()
   writeUser(home3, { extraWrite: [{ dir: '~/.local/share/local-sandbox/x', files: ['*'] }] })
@@ -224,15 +228,16 @@ test('extraWrite dirs going through the data volume fail', { skip: !dataVolumeNa
     assert.match(msg, DATA_VOLUME_MESSAGE, name)
     assert.doesNotMatch(msg, /which the sandbox can write/, name)
   }
-  // A written with the data volume: A is refused, and B is not seen under A.
+  // A written with the data volume: A is refused. (B may be reported too: the
+  // realpath of Bun gives the usual name of A, that of Node does not.)
   const home = tmpHome()
   const msg = overlapLoad(home, { dir: '~/notes/x.md', files: ['*'] }, { dir: `${dataVolumeName(home)}/notes`, files: ['*.md'] }) ?? ''
   assert.match(msg, new RegExp(`dir ${dataVolumeName(home)}/notes goes through /System/Volumes/Data,`))
-  assert.doesNotMatch(msg, /dir ~\/notes\/x\.md/)
-  // The sandbox's directories written with the data volume.
+  // The sandbox's directories written with the data volume. With the realpath
+  // of Bun they are refused by their usual name.
   const home2 = tmpHome()
   writeUser(home2, { extraWrite: [{ dir: '/System/Volumes/Data/private/tmp/claude/x', files: ['*'] }] })
-  assert.throws(() => loadConfig({ srcDir, home: home2, env: {} }), DATA_VOLUME_MESSAGE)
+  assert.throws(() => loadConfig({ srcDir, home: home2, env: {} }), (e) => DATA_VOLUME_MESSAGE.test(e.message) || /is in the sandbox's or the launcher's directories/.test(e.message))
 })
 
 test('a place the sandbox can write before the data volume is reported first', { skip: !dataVolumeName(tmpHome()) && 'no /System/Volumes/Data' }, () => {
@@ -243,6 +248,42 @@ test('a place the sandbox can write before the data volume is reported first', {
   const msg = overlapLoad(home, { dir: '~/notes/x.md/sub', files: ['*'] }) ?? ''
   assert.match(msg, /goes through .*notes\/x\.md, which the sandbox can write/)
   assert.doesNotMatch(msg, DATA_VOLUME_MESSAGE)
+})
+
+test('writablePlace finds a way through the data volume, by its spelling', () => {
+  // By the spelling alone, so this runs where /System/Volumes/Data is missing too.
+  const d = tmpHome()
+  const w = path.join(d, 'w')
+  fs.mkdirSync(w)
+  const dv = '/System/Volumes/Data'
+  assert.deepEqual(writablePlace(`${dv}${w}/helper`, [w]), { place: dv, dataVolume: true })
+  assert.deepEqual(writablePlace(dv, [w]), { place: dv, dataVolume: true })
+  assert.equal(writablePlace(`${d}/missing${dv}/x`, [w]), undefined)
+  assert.equal(writablePlace(`${dv}X/y`, [w]), undefined)
+  assert.equal(writablePlace('/system/volumes/data/x', [w]).dataVolume, true)
+  // A symlink to the data volume, dangling or not.
+  fs.symlinkSync(`${dv}${w}/helper`, path.join(d, 'helper'))
+  assert.equal(writablePlace(path.join(d, 'helper'), [w]).dataVolume, true)
+  assert.match(writablePlaceError(path.join(d, 'helper'), [w]), new RegExp(`^${d}/helper ${DATA_VOLUME_MESSAGE.source}`))
+  // The first place on the way decides: a place the sandbox can write before
+  // the data volume is reported as such.
+  fs.symlinkSync(`${dv}${d}/outside`, path.join(w, 'link'))
+  assert.deepEqual(writablePlace(path.join(w, 'link/gpg'), [w]), { place: w, root: w })
+})
+
+test('claudePath, caCerts and the user config through the data volume fail', () => {
+  const home = tmpHome()
+  const dv = `/System/Volumes/Data${home}`
+  fs.mkdirSync(path.join(home, 'safe'))
+  fs.symlinkSync(`${dv}/safe`, path.join(home, 'link'))
+  writeUser(home, { caCerts: [{ path: `${dv}/safe/ca.pem` }], claudePath: '~/link/claude' })
+  assert.throws(() => loadConfig({ srcDir, home, env: {} }), (e) =>
+    e.message.includes(`caCerts[0]: ${dv}/safe/ca.pem goes through /System/Volumes/Data, the data volume's other name`) &&
+    e.message.includes(`claudePath: ${home}/link/claude goes through /System/Volumes/Data, the data volume's other name`))
+  writeUser(home, { caCerts: [{ path: '~/safe/ca.pem' }], claudePath: '~/safe/claude' })
+  assert.doesNotThrow(() => loadConfig({ srcDir, home, env: {} }))
+  // The user config itself, missing or not.
+  assert.throws(() => loadConfig({ srcDir, home, env: { XDG_CONFIG_HOME: `${dv}/.config` } }), DATA_VOLUME_MESSAGE)
 })
 
 test('extraWrite dirs with too many symlinks fail', () => {
@@ -429,6 +470,41 @@ test('writableRoots uses the extraWrite dirs resolved at start', () => {
   assert.ok(!writableRoots(config, home).includes('/x'))
 })
 
+test('writableRoots counts ~/.claude/debug and ~/.npm/_logs, whatever denyRead and claudeReadable say', () => {
+  const home = tmpHome()
+  const roots = writableRoots({}, home)
+  assert.ok(roots.includes(path.join(home, '.claude/debug')))
+  assert.ok(roots.includes(path.join(home, '.npm/_logs')))
+  // In them, and through an outside symlink pointing into them.
+  fs.mkdirSync(path.join(home, '.claude/debug'), { recursive: true })
+  fs.writeFileSync(path.join(home, '.claude/debug/gpg'), '')
+  fs.symlinkSync(path.join(home, '.claude/debug/gpg'), path.join(home, 'gpg'))
+  assert.equal(writablePlace(path.join(home, '.claude/debug/gpg'), roots).root, path.join(home, '.claude/debug'))
+  assert.equal(writablePlace(path.join(home, 'gpg'), roots).root, path.join(home, '.claude/debug'))
+  // Missing at start.
+  assert.equal(writablePlace(path.join(home, '.npm/_logs/bin/node'), roots).root, path.join(home, '.npm/_logs'))
+  assert.equal(writablePlace(path.join(home, '.claude/local/claude'), roots), undefined)
+  // PATH drops the directories in them.
+  assert.equal(filteredPath(`/usr/bin:${home}/.npm/_logs/bin:${home}/.claude/debug:/bin`, roots), '/usr/bin:/bin')
+})
+
+test('writableRoots counts ~/.claude/debug when ~/.claude is a symlink', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'dots/claude/debug'), { recursive: true })
+  fs.symlinkSync(path.join(home, 'dots/claude'), path.join(home, '.claude'))
+  const roots = writableRoots({}, home)
+  assert.ok(roots.includes(path.join(home, 'dots/claude/debug')))
+  for (const p of ['.claude/debug/gpg', 'dots/claude/debug/gpg']) {
+    assert.equal(writablePlace(path.join(home, p), roots).root, path.join(home, 'dots/claude/debug'))
+  }
+})
+
+test('outerRepos cannot contain ~/.claude/debug', () => {
+  const home = tmpHome()
+  writeUser(home, { outerRepos: ['~/.claude'] })
+  assert.throws(() => loadConfig({ srcDir, home, env: {} }), /outerRepos: ~\/\.claude .* is in or contains a place the sandbox can write/)
+})
+
 test('extraWriteRules and scanExtraWrite need the resolved dirs', () => {
   const config = { extraWrite: [{ dir: '/x', files: ['*.md'] }] }
   assert.throws(() => extraWriteRules(config), /not resolved/)
@@ -550,6 +626,42 @@ test('mcpOAuth is appended, and its store is in the default denyRead', () => {
   assert.ok(config.denyRead.includes('~/.local/state/local-sandbox/mcp-oauth'))
 })
 
+test('an install directory in a place the sandbox writes fails', () => {
+  const home = tmpHome()
+  const install = path.join(home, '.local/share/local-sandbox/cache/x')
+  fs.mkdirSync(install, { recursive: true })
+  fs.copyFileSync(path.join(srcDir, 'config.json'), path.join(install, 'config.json'))
+  assert.throws(() => loadConfig({ srcDir: install, home, env: {} }), /is installed in .*overlaps/)
+  // Through a symlink too.
+  const link = path.join(home, 'link')
+  fs.symlinkSync(install, link)
+  assert.throws(() => loadConfig({ srcDir: link, home, env: {} }), /is installed in .*overlaps/)
+})
+
+test('an install directory in or containing ~/.claude/debug or ~/.npm/_logs fails', () => {
+  for (const rel of ['.npm/_logs/x', '.npm', '.claude']) {
+    const home = tmpHome()
+    const install = path.join(home, rel)
+    fs.mkdirSync(install, { recursive: true })
+    fs.copyFileSync(path.join(srcDir, 'config.json'), path.join(install, 'config.json'))
+    assert.throws(() => loadConfig({ srcDir: install, home, env: {} }), /is installed in .*overlaps/, rel)
+  }
+})
+
+test('extraWrite and the install directory cannot overlap in either direction', () => {
+  const home = tmpHome()
+  const install = path.join(home, 'tools/local-sandbox/v1')
+  fs.mkdirSync(path.join(install, 'lib'), { recursive: true })
+  fs.mkdirSync(path.join(home, 'tools/local-sandbox/v10'))
+  fs.copyFileSync(path.join(srcDir, 'config.json'), path.join(install, 'config.json'))
+  for (const dir of ['~/tools', '~/tools/local-sandbox/v1', '~/tools/local-sandbox/v1/lib']) {
+    writeUser(home, { extraWrite: [{ dir, files: ['*.md'] }] })
+    assert.throws(() => loadConfig({ srcDir: install, home, env: {} }), /is installed in .*overlaps/, dir)
+  }
+  writeUser(home, { extraWrite: [{ dir: '~/tools/local-sandbox/v10', files: ['*.md'] }] })
+  assert.doesNotThrow(() => loadConfig({ srcDir: install, home, env: {} }))
+})
+
 test('the OAuth callback port is opened only when a writeAllow entry has keepAuthorization', () => {
   const keep = { host: 'mcp.example.com', path: '/', keepAuthorization: true }
   const loaded = (user) => {
@@ -569,4 +681,302 @@ test('the OAuth callback port is opened only when a writeAllow entry has keepAut
   }
   assert.equal(oauthCallbackPort({ mcpOAuthCallbackPort: 47391, writeAllow: [{ host: 'a', path: '/' }, keep] }), 47391)
   assert.equal(oauthCallbackPort({ mcpOAuthCallbackPort: 47391 }), null)
+})
+
+// ---------- extraWrite history ----------
+
+// historyErrors for one extraWrite entry, with ~/notes and files * recorded.
+function historyCheck(home, entry, history = { version: 1, extraWrite: [{ dir: path.join(home, 'notes'), files: ['*'] }] }) {
+  writeUser(home, { extraWrite: [entry] })
+  const { config } = loadConfig({ srcDir, home, env: {} })
+  return historyErrors(config, history, home)
+}
+
+test('a dir through a symlink planted under an earlier entry fails', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'notes'))
+  fs.mkdirSync(path.join(home, 'outside'))
+  fs.symlinkSync(path.join(home, 'outside'), path.join(home, 'notes/sub'))
+  const errors = historyCheck(home, { dir: '~/notes/sub', files: ['*.md'] })
+  assert.equal(errors.length, 1)
+  assert.match(errors[0], new RegExp(`^extraWrite: dir ~/notes/sub goes through ${home}/notes/sub, a symlink where the sandbox could write before \\(extraWrite dir ${home}/notes, files \\*\\); remove it`))
+})
+
+// A looping one fails earlier, as too many symlinks.
+test('a dangling symlink under an earlier entry fails', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'notes'))
+  fs.symlinkSync('missing', path.join(home, 'notes/sub'))
+  const errors = historyCheck(home, { dir: '~/notes/sub', files: ['*.md'] })
+  assert.match(errors[0] ?? '', /a symlink where the sandbox could write before/)
+})
+
+test('a real directory under an earlier entry loads', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'notes/sub'), { recursive: true })
+  assert.deepEqual(historyCheck(home, { dir: '~/notes/sub', files: ['*.md'] }), [])
+  assert.deepEqual(historyCheck(home, { dir: '~/notes/x', files: ['*.md'] }), [])
+  // ~/ dirs are joined as text: ~/notes/sub/../x is ~/notes/x.
+  assert.deepEqual(historyCheck(home, { dir: '~/notes/sub/../x', files: ['*.md'] }), [])
+})
+
+test('every covered place on the way is checked, not only the first', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'notes/sub'), { recursive: true })
+  fs.mkdirSync(path.join(home, 'outside'))
+  fs.symlinkSync(path.join(home, 'outside'), path.join(home, 'notes/sub/deep'))
+  const errors = historyCheck(home, { dir: '~/notes/sub/deep', files: ['*.md'] })
+  assert.match(errors[0] ?? '', new RegExp(`goes through ${home}/notes/sub/deep, a symlink`))
+})
+
+test('a symlink outside reaching a planted symlink fails', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'notes'))
+  fs.mkdirSync(path.join(home, 'outside'))
+  fs.symlinkSync(path.join(home, 'outside'), path.join(home, 'notes/sub'))
+  fs.symlinkSync(path.join(home, 'notes/sub'), path.join(home, 'other'))
+  const errors = historyCheck(home, { dir: '~/other', files: ['*.md'] })
+  assert.match(errors[0] ?? '', new RegExp(`dir ~/other goes through ${home}/notes/sub, a symlink`))
+})
+
+test('the real path of a symlink the user made loads', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'notes'))
+  fs.mkdirSync(path.join(home, 'Dropbox/notes'), { recursive: true })
+  fs.symlinkSync(path.join(home, 'Dropbox/notes'), path.join(home, 'notes/sub'))
+  assert.deepEqual(historyCheck(home, { dir: '~/Dropbox/notes', files: ['*.md'] }), [])
+})
+
+test('patterns with several segments cover only the places they match', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'notes'))
+  fs.mkdirSync(path.join(home, 'elsewhere'))
+  fs.symlinkSync(path.join(home, 'elsewhere'), path.join(home, 'notes/tasks'))
+  const history = { version: 1, extraWrite: [{ dir: path.join(home, 'notes'), files: ['*/*.md'] }] }
+  assert.deepEqual(historyCheck(home, { dir: '~/notes/tasks', files: ['*.md'] }, history), [])
+  // A match of the whole pattern is covered.
+  fs.unlinkSync(path.join(home, 'notes/tasks'))
+  fs.mkdirSync(path.join(home, 'notes/tasks'))
+  fs.symlinkSync(path.join(home, 'elsewhere'), path.join(home, 'notes/tasks/x.md'))
+  assert.match(historyCheck(home, { dir: '~/notes/tasks/x.md', files: ['*.txt'] }, history)[0] ?? '', /notes\/tasks\/x\.md, a symlink where .*files \*\/\*\.md/)
+})
+
+test('letter case is not told apart when matching earlier entries', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'notes'))
+  fs.mkdirSync(path.join(home, 'outside'))
+  fs.symlinkSync(path.join(home, 'outside'), path.join(home, 'notes/sub'))
+  const history = { version: 1, extraWrite: [{ dir: path.join(home, 'Notes'), files: ['SUB'] }] }
+  assert.match(historyCheck(home, { dir: '~/notes/sub', files: ['*.md'] }, history)[0] ?? '', /a symlink where/)
+})
+
+test('.. going back out of a covered place fails', () => {
+  for (const dir of ['notes/sub/../x', 'notes/sub/..', 'notes/sub/m/../../x']) {
+    const home = tmpHome()
+    fs.mkdirSync(path.join(home, 'notes/sub'), { recursive: true })
+    fs.mkdirSync(path.join(home, 'notes/x'))
+    const errors = historyCheck(home, { dir: `${home}/${dir}`, files: ['*.md'] })
+    assert.match(errors[0] ?? '', /was resolved to .*, not under .*notes\/sub, where the sandbox could write before/, dir)
+  }
+  // .. in the target of a symlink outside.
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'notes/sub'), { recursive: true })
+  fs.mkdirSync(path.join(home, 'notes/x'))
+  fs.symlinkSync('notes/sub/../x', path.join(home, 'link'))
+  assert.match(historyCheck(home, { dir: '~/link', files: ['*.md'] })[0] ?? '', /not under .*notes\/sub,/)
+})
+
+test('a covered place replaced between resolving the dir and the check fails', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'notes'))
+  fs.mkdirSync(path.join(home, 'outside'))
+  fs.symlinkSync(path.join(home, 'outside'), path.join(home, 'notes/sub'))
+  writeUser(home, { extraWrite: [{ dir: '~/notes/sub', files: ['*.md'] }] })
+  const { config } = loadConfig({ srcDir, home, env: {} })
+  assert.equal(config.extraWrite[0].realDir, path.join(home, 'outside'))
+  fs.unlinkSync(path.join(home, 'notes/sub'))
+  fs.mkdirSync(path.join(home, 'notes/sub'))
+  const errors = historyErrors(config, { version: 1, extraWrite: [{ dir: path.join(home, 'notes'), files: ['*'] }] }, home)
+  assert.match(errors[0] ?? '', new RegExp(`dir ~/notes/sub was resolved to ${home}/outside, not under ${home}/notes/sub,`))
+})
+
+test('a dangling symlink before a covered place fails', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'notes/sub'), { recursive: true })
+  fs.symlinkSync(path.join(home, 'notes/sub/missing'), path.join(home, 'link'))
+  assert.match(historyCheck(home, { dir: '~/link', files: ['*.md'] })[0] ?? '', /not under .*notes\/sub,/)
+})
+
+test('one error per dir, for every dir', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'notes'))
+  fs.mkdirSync(path.join(home, 'outside'))
+  fs.symlinkSync(path.join(home, 'outside'), path.join(home, 'notes/a'))
+  fs.symlinkSync(path.join(home, 'outside'), path.join(home, 'notes/b'))
+  writeUser(home, { extraWrite: [{ dir: '~/notes/a', files: ['x.md'] }, { dir: '~/notes/b', files: ['y.md'] }] })
+  const { config } = loadConfig({ srcDir, home, env: {} })
+  const errors = historyErrors(config, { version: 1, extraWrite: [{ dir: path.join(home, 'notes'), files: ['*', 'a'] }] }, home)
+  assert.equal(errors.length, 2)
+})
+
+test('an empty history finds nothing', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'notes'))
+  fs.mkdirSync(path.join(home, 'outside'))
+  fs.symlinkSync(path.join(home, 'outside'), path.join(home, 'notes/sub'))
+  assert.deepEqual(historyCheck(home, { dir: '~/notes/sub', files: ['*.md'] }, EMPTY_HISTORY), [])
+})
+
+test('parseHistory accepts the recorded form and refuses others', () => {
+  const ok = { version: 1, extraWrite: [{ dir: '/Users/me/notes', files: ['*', '*/*.md'] }] }
+  assert.deepEqual(parseHistory(JSON.stringify(ok)), ok)
+  for (const [text, re] of [
+    ['{', /not JSON/],
+    ['[]', /not a JSON object/],
+    ['{"version":2,"extraWrite":[]}', /version is not 1/],
+    ['{"version":1}', /extraWrite is not an array/],
+    ['{"version":1,"extraWrite":[1]}', /extraWrite\[0\] is not an object/],
+    ['{"version":1,"extraWrite":[{"dir":"rel","files":[]}]}', /extraWrite\[0\]\.dir/],
+    ['{"version":1,"extraWrite":[{"dir":"/a/../b","files":[]}]}', /extraWrite\[0\]\.dir/],
+    ['{"version":1,"extraWrite":[{"dir":"/a/.x","files":[]}]}', /extraWrite\[0\]\.dir/],
+    ['{"version":1,"extraWrite":[{"dir":"/a"}]}', /extraWrite\[0\]\.files is not an array/],
+    ['{"version":1,"extraWrite":[{"dir":"/a","files":["["]}]}', /files: "\[" cannot have/],
+    ['{"version":1,"extraWrite":[{"dir":"/a","files":["**"]}]}', /files: "\*\*" cannot have \*\*/],
+    ['{"version":1,"extraWrite":[{"dir":"/a","files":[1]}]}', /files: 1 must be/],
+  ]) {
+    assert.throws(() => parseHistory(text), re, text)
+  }
+})
+
+test('mergeHistory adds the real dirs and merges files of the same dir', () => {
+  const home = tmpHome()
+  fs.mkdirSync(path.join(home, 'real/notes'), { recursive: true })
+  fs.symlinkSync(path.join(home, 'real/notes'), path.join(home, 'notes'))
+  fs.mkdirSync(path.join(home, 'docs'))
+  writeUser(home, { extraWrite: [{ dir: '~/notes', files: ['*.md', 'x/*.txt'] }, { dir: '~/docs', files: ['*.md'] }] })
+  const { config } = loadConfig({ srcDir, home, env: {} })
+  const before = { version: 1, extraWrite: [{ dir: path.join(home, 'real/notes'), files: ['*'] }, { dir: '/old', files: ['a'] }] }
+  assert.deepEqual(mergeHistory(before, config), {
+    version: 1,
+    extraWrite: [
+      { dir: path.join(home, 'real/notes'), files: ['*', '*.md', 'x/*.txt'] },
+      { dir: '/old', files: ['a'] },
+      { dir: path.join(home, 'docs'), files: ['*.md'] },
+    ],
+  })
+  // The input is not changed, and merging again changes nothing.
+  assert.deepEqual(before.extraWrite[0].files, ['*'])
+  const once = mergeHistory(before, config)
+  assert.deepEqual(mergeHistory(once, config), once)
+  assert.deepEqual(mergeHistory(EMPTY_HISTORY, { extraWrite: [] }), { version: 1, extraWrite: [] })
+})
+
+// ---------- the history in the other checks ----------
+
+function writeHistory(home, extraWrite) {
+  const p = historyPath(home)
+  fs.mkdirSync(path.dirname(p), { recursive: true })
+  fs.writeFileSync(p, JSON.stringify({ version: 1, extraWrite }))
+  return p
+}
+
+test('writablePlace finds places an entry of the history let the sandbox write', () => {
+  const home = tmpHome()
+  const notes = path.join(home, 'notes')
+  fs.mkdirSync(path.join(notes, 'bin'), { recursive: true })
+  fs.mkdirSync(path.join(notes, 'a'), { recursive: true })
+  fs.mkdirSync(path.join(home, 'other'))
+  fs.writeFileSync(path.join(notes, 'bin/claude'), '')
+  fs.symlinkSync(path.join(home, 'other'), path.join(notes, 'link'))
+  const places = (files) => writablePlaces({}, home, { version: 1, extraWrite: [{ dir: notes, files }] })
+  // A regular file and a symlink pointing outside, both below a match.
+  assert.deepEqual(writablePlace(path.join(notes, 'bin/claude'), places(['*'])), { place: path.join(notes, 'bin'), entry: { dir: notes, file: '*' } })
+  assert.equal(writablePlace(path.join(notes, 'link/claude'), places(['*'])).place, path.join(notes, 'link'))
+  // Patterns match step by step; letter case is not told apart.
+  assert.equal(writablePlace(path.join(notes, 'bin/claude'), places(['*.md'])), undefined)
+  assert.equal(writablePlace(path.join(notes, 'BIN/claude'), places(['bin'])).place, path.join(notes, 'BIN'))
+  assert.equal(writablePlace(path.join(notes, 'a/x.md/y'), places(['*/*.md'])).place, path.join(notes, 'a/x.md'))
+  assert.equal(writablePlace(path.join(notes, 'a/claude'), places(['*/*.md'])), undefined)
+  assert.equal(writablePlace(path.join(notes, 'a'), places(['*/*.md'])), undefined)
+  // The dir itself is not a place the entry let the sandbox write.
+  assert.equal(writablePlace(notes, places(['*'])), undefined)
+  // Without the history, as before.
+  assert.equal(writablePlace(path.join(notes, 'bin/claude'), writableRoots({}, home)), undefined)
+  assert.equal(writablePlace(path.join(notes, 'bin/claude'), withHistory(places(['*']), EMPTY_HISTORY)), undefined)
+})
+
+test('a place both roots and the history cover is reported as a root; the first step wins', () => {
+  const home = tmpHome()
+  const notes = path.join(home, 'notes')
+  fs.mkdirSync(path.join(notes, 'sub'), { recursive: true })
+  const history = { version: 1, extraWrite: [{ dir: notes, files: ['*'] }] }
+  const p = path.join(notes, 'sub/deeper/claude')
+  const err = (realDir) => writablePlaceError(p, writablePlaces({ extraWrite: [{ realDir }] }, home, history))
+  // The same step: the root.
+  assert.equal(err(path.join(notes, 'sub')), `${p} goes through ${notes}/sub, which the sandbox can write`)
+  // The history at an earlier step than the root.
+  assert.match(err(path.join(notes, 'sub/deeper')), /goes through .*\/notes\/sub, where the sandbox could write before/)
+  // The root at an earlier step than the history.
+  assert.equal(err(notes), `${p} goes through ${notes}, which the sandbox can write`)
+})
+
+test('claudePath, caCerts and the user config through a place of the history fail', () => {
+  const home = tmpHome()
+  const notes = path.join(home, 'notes')
+  fs.mkdirSync(path.join(notes, 'bin'), { recursive: true })
+  fs.writeFileSync(path.join(notes, 'bin/claude'), '')
+  fs.writeFileSync(path.join(notes, 'bin/ca.pem'), '')
+  writeUser(home, { claudePath: '~/notes/bin/claude', caCerts: [{ path: '~/notes/bin/ca.pem' }] })
+  assert.doesNotThrow(() => loadConfig({ srcDir, home, env: {} }))
+  const file = writeHistory(home, [{ dir: notes, files: ['*'] }])
+  assert.throws(() => loadConfig({ srcDir, home, env: {} }), (e) =>
+    e.message.includes(`claudePath: ${notes}/bin/claude goes through ${notes}/bin, where the sandbox could write before (extraWrite dir ${notes}, files *); move it out of there, or if you have checked what is there, remove ${file} to forget the earlier entries`) &&
+    e.message.includes(`caCerts[0]: ${notes}/bin/ca.pem goes through ${notes}/bin, where the sandbox could write before`))
+  writeHistory(home, [{ dir: notes, files: ['*.md'] }])
+  assert.doesNotThrow(() => loadConfig({ srcDir, home, env: {} }))
+  // The user config itself.
+  writeHistory(home, [{ dir: notes, files: ['*'] }])
+  writeUser(home, {})
+  assert.throws(() => loadConfig({ srcDir, home, env: { XDG_CONFIG_HOME: path.join(notes, 'cfg') } }), /local-sandbox\/config.json goes through .*\/notes\/cfg, where the sandbox could write before/)
+})
+
+test('loadConfig returns the history, and fails when it cannot be used', () => {
+  const home = tmpHome()
+  assert.deepEqual(loadConfig({ srcDir, home, env: {} }).history, EMPTY_HISTORY)
+  writeHistory(home, [{ dir: path.join(home, 'notes'), files: ['*'] }])
+  assert.deepEqual(loadConfig({ srcDir, home, env: {} }).history.extraWrite, [{ dir: path.join(home, 'notes'), files: ['*'] }])
+  fs.writeFileSync(historyPath(home), '{')
+  assert.throws(() => loadConfig({ srcDir, home, env: {} }), /cannot use .*extra-write-history.json: not JSON .*; fix or remove it/)
+})
+
+test('the install directory cannot overlap a place of the history in any direction', () => {
+  const home = tmpHome()
+  const file = historyPath(home)
+  const notes = path.join(home, 'notes')
+  const install = path.join(notes, 'ls')
+  const errs = (dir, files) => installHistoryErrors(install, { version: 1, extraWrite: [{ dir, files }] }, file)
+  // The install directory is a place the entry let the sandbox write.
+  assert.deepEqual(errs(notes, ['*']), [`local-sandbox is installed in ${install}, which overlaps ${install}, where the sandbox could write before (extraWrite dir ${notes}, files *); install it elsewhere, or if you have checked what is there, remove ${file} to forget the earlier entries`])
+  assert.match(errs(home, ['*'])[0], new RegExp(`which overlaps ${home}/notes, where`))
+  // The entry's dir is the install directory or below it.
+  assert.match(errs(install, ['*.md'])[0], new RegExp(`which overlaps ${install}, where`))
+  assert.match(errs(path.join(install, 'lib'), ['*.md'])[0], new RegExp(`which overlaps ${install}/lib, where`))
+  // The install directory contains a place the entry let the sandbox write.
+  assert.deepEqual(errs(notes, ['*/*']), [`local-sandbox is installed in ${install}, which overlaps ${notes}, where the sandbox could write before (extraWrite dir ${notes}, files */*); install it elsewhere, or if you have checked what is there, remove ${file} to forget the earlier entries`])
+  assert.equal(errs(home, ['notes/*/x']).length, 1)
+  // No overlap.
+  assert.deepEqual(errs(notes, ['*.md']), [])
+  assert.deepEqual(errs(notes, ['x/*']), [])
+  assert.deepEqual(errs(path.join(home, 'other'), ['*']), [])
+  assert.deepEqual(errs(install, []), [])
+})
+
+test('an install directory under a place of the history fails to load', () => {
+  const home = tmpHome()
+  const install = path.join(home, 'notes/ls')
+  fs.mkdirSync(install, { recursive: true })
+  fs.copyFileSync(path.join(srcDir, 'config.json'), path.join(install, 'config.json'))
+  assert.doesNotThrow(() => loadConfig({ srcDir: install, home, env: {} }))
+  writeHistory(home, [{ dir: path.join(home, 'notes'), files: ['*'] }])
+  assert.throws(() => loadConfig({ srcDir: install, home, env: {} }), /is installed in .*, which overlaps .*, where the sandbox could write before/)
 })

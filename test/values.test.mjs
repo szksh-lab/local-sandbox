@@ -2,8 +2,9 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
+import { rootCertificates } from 'node:tls'
 import { test } from 'node:test'
-import { staticErrors } from '../lib/config.mjs'
+import { historyPath, staticErrors, writablePlaces } from '../lib/config.mjs'
 import {
   CommandValue,
   GPG_PROGRAM_REGEXP,
@@ -13,9 +14,11 @@ import {
   configFileError,
   execFailure,
   filteredPath,
+  filteredPathInfo,
   gpgProgramFrom,
   linkChainError,
   headerLines,
+  onceLog,
   parseValue,
   resolveCommand,
   runCommand,
@@ -66,9 +69,11 @@ test('every symlink hop must be outside the places the sandbox writes', () => {
   fs.symlinkSync(path.join(d, 'safe/real'), path.join(writable, 'hop'))
   fs.symlinkSync(path.join(writable, 'hop'), path.join(d, 'bin/tool2'))
   assert.throws(() => resolveCommand('tool2', { pathEnv: `${d}/bin`, roots: [writable], home: d }), /sandbox can write/)
-  // A link chain fully outside is returned as the link, not its target.
-  fs.symlinkSync(path.join(d, 'safe/real'), path.join(d, 'bin/tool3'))
-  assert.equal(resolveCommand('tool3', { pathEnv: `${d}/bin`, roots: [writable], home: d }), path.join(d, 'bin/tool3'))
+  // A link chain fully outside is returned as the link, not its target (in a
+  // directory of its own: bin is skipped as a whole for tool and tool2).
+  fs.mkdirSync(path.join(d, 'bin3'))
+  fs.symlinkSync(path.join(d, 'safe/real'), path.join(d, 'bin3/tool3'))
+  assert.equal(resolveCommand('tool3', { pathEnv: `${d}/bin:${d}/bin3`, roots: [writable], home: d }), path.join(d, 'bin3/tool3'))
 })
 
 // A symlink in a place the sandbox writes can be pointed elsewhere after the
@@ -139,6 +144,174 @@ test('too many symlinks, a missing file, and a directory are refused', () => {
   assert.equal(linkChainError(path.join(d, 'missing'), []), `${d}/missing does not exist`)
   assert.equal(linkChainError(path.join(d, 'missing'), [], { missingOk: true }), undefined)
   assert.equal(linkChainError(d, []), `${d} is not a file`)
+})
+
+// Commands run outside look names up in the PATH they get: a symlink in a
+// PATH directory to a place the sandbox writes would run what the sandbox put
+// there, so the whole directory is skipped.
+test('PATH directories with a symlink through a place the sandbox writes are skipped', () => {
+  const d = tmp()
+  const w = path.join(d, 'w')
+  fs.mkdirSync(path.join(w, 'dir'), { recursive: true })
+  exe(path.join(w, 'helper'))
+  exe(path.join(d, 'safe/real'))
+  const roots = [w]
+  const dirs = {}
+  for (const [name, target] of [
+    ['file', path.join(w, 'helper')],
+    ['dir', path.join(w, 'dir')],
+    ['dangling', path.join(w, 'missing')],
+    // A link outside through a link inside the writable place.
+    ['hop', path.join(w, 'hop')],
+  ]) {
+    dirs[name] = path.join(d, `bin-${name}`)
+    exe(path.join(dirs[name], 'tool'))
+    fs.symlinkSync(target, path.join(dirs[name], 'helper'))
+  }
+  fs.symlinkSync(path.join(d, 'safe/real'), path.join(w, 'hop'))
+  // Symlinks to safe places and plain files only: kept.
+  const ok = path.join(d, 'bin-ok')
+  exe(path.join(ok, 'tool'))
+  fs.symlinkSync(path.join(d, 'safe/real'), path.join(ok, 'real'))
+  fs.symlinkSync('tool', path.join(ok, 'alias'))
+  for (const [name, dir] of Object.entries(dirs)) {
+    const logs = []
+    const r = filteredPathInfo(`${dir}:${ok}`, roots, (m) => logs.push(m))
+    assert.equal(r.path, ok, name)
+    assert.equal(r.skipped.length, 1, name)
+    assert.equal(r.skipped[0].dir, dir)
+    assert.match(r.skipped[0].reason, new RegExp(`^${dir}/helper goes through .*, which the sandbox can write$`), name)
+    assert.deepEqual(logs, [`PATH: skipped ${dir}: ${r.skipped[0].reason}`])
+  }
+  assert.equal(filteredPath(`${dirs.file}:${ok}`, roots), ok)
+  // The same directory twice: checked and logged once, skipped both times.
+  const logs = []
+  assert.equal(filteredPathInfo(`${dirs.file}:${ok}:${dirs.file}`, roots, (m) => logs.push(m)).path, ok)
+  assert.equal(logs.length, 1)
+  // A directory the sandbox writes, a relative or missing one: skipped without a reason.
+  const quiet = filteredPathInfo(`${w}:rel:${d}/missing:${ok}`, roots, (m) => logs.push(m))
+  assert.deepEqual(quiet, { path: ok, skipped: [] })
+  assert.equal(logs.length, 1)
+})
+
+const DATA_VOLUME_MESSAGE = "goes through /System/Volumes/Data, the data volume's other name of /Users, /private and others; write the path (and the symlinks on the way) with those names, or do not use a place that has no other name (such as /home)"
+
+test('PATH directories through the data volume are skipped with a reason, missing or not', () => {
+  // By the spelling alone, so this runs where /System/Volumes/Data is missing too.
+  const d = tmp()
+  const w = path.join(d, 'w')
+  const ok = path.join(d, 'ok')
+  exe(path.join(ok, 'tool'))
+  const alias = `/System/Volumes/Data${d}/missing`
+  const bin = path.join(d, 'bin')
+  exe(path.join(bin, 'tool'))
+  fs.symlinkSync(`/System/Volumes/Data${w}/helper`, path.join(bin, 'helper'))
+  const logs = []
+  const r = filteredPathInfo(`${alias}:${bin}:${ok}`, [w], (m) => logs.push(m))
+  assert.equal(r.path, ok)
+  assert.deepEqual(r.skipped, [
+    { dir: alias, reason: `${alias} ${DATA_VOLUME_MESSAGE}` },
+    { dir: bin, reason: `${bin}/helper ${DATA_VOLUME_MESSAGE}` },
+  ])
+  assert.deepEqual(logs, r.skipped.map((x) => `PATH: skipped ${x.dir}: ${x.reason}`))
+  // A name is looked up after them; the error tells why they were skipped.
+  assert.equal(resolveCommand('tool', { pathEnv: `${alias}:${bin}:${ok}`, roots: [w], home: d }), path.join(ok, 'tool'))
+  assert.throws(() => resolveCommand('tool', { pathEnv: `${alias}:${bin}`, roots: [w], home: d }), (e) =>
+    e.message.includes(`; skipped ${alias}: ${alias} ${DATA_VOLUME_MESSAGE}`) && e.message.includes(`; skipped ${bin}: ${bin}/helper ${DATA_VOLUME_MESSAGE}`))
+  // A file through the data volume, by an absolute path.
+  assert.equal(linkChainError(`/System/Volumes/Data${ok}/tool`, [w]), `/System/Volumes/Data${ok}/tool ${DATA_VOLUME_MESSAGE}`)
+  assert.equal(configFileError(`/System/Volumes/Data${ok}/gitconfig`, [w]), `/System/Volumes/Data${ok}/gitconfig ${DATA_VOLUME_MESSAGE}`)
+})
+
+test('PATH directories that exist through the data volume are skipped', { skip: !fs.existsSync(path.join('/System/Volumes/Data', tmp())) && 'no /System/Volumes/Data' }, () => {
+  const d = tmp()
+  const bin = path.join(d, 'bin')
+  exe(path.join(bin, 'tool'))
+  const alias = `/System/Volumes/Data${bin}`
+  assert.deepEqual(filteredPathInfo(`${alias}:${bin}`, []), { path: bin, skipped: [{ dir: alias, reason: `${alias} ${DATA_VOLUME_MESSAGE}` }] })
+  assert.equal(resolveCommand('tool', { pathEnv: `${alias}:${bin}`, roots: [], home: d }), path.join(bin, 'tool'))
+})
+
+test('".." in a PATH directory is taken as the OS takes it', () => {
+  const d = tmp()
+  const w = path.join(d, 'w')
+  exe(path.join(w, 'helper'))
+  fs.mkdirSync(path.join(d, 'real/sub'), { recursive: true })
+  fs.mkdirSync(path.join(d, 'home'))
+  // home/x/.. is real, which has the symlink; path.join would make it home.
+  fs.symlinkSync(path.join(d, 'real/sub'), path.join(d, 'home/x'))
+  fs.symlinkSync(path.join(w, 'helper'), path.join(d, 'real/helper'))
+  const dir = `${d}/home/x/..`
+  const r = filteredPathInfo(dir, [w])
+  assert.equal(r.path, '')
+  assert.match(r.skipped[0].reason, /goes through .*, which the sandbox can write/)
+})
+
+test('PATH directories that cannot be read are skipped', { skip: process.getuid?.() === 0 }, () => {
+  const d = tmp()
+  const dir = path.join(d, 'bin')
+  exe(path.join(dir, 'tool'))
+  const notDir = exe(path.join(d, 'file'))
+  try {
+    // Searchable but not readable: what is in it cannot be checked.
+    for (const mode of [0o311, 0o000]) {
+      fs.chmodSync(dir, mode)
+      const r = filteredPathInfo(`${dir}:${notDir}`, [])
+      assert.equal(r.path, '')
+      assert.deepEqual(r.skipped, [
+        { dir, reason: 'cannot read it (EACCES)' },
+        { dir: notDir, reason: 'cannot read it (ENOTDIR)' },
+      ])
+    }
+  } finally {
+    fs.chmodSync(dir, 0o755)
+  }
+})
+
+test('commands run outside do not find what a skipped PATH directory has', async () => {
+  const d = tmp()
+  const w = path.join(d, 'w')
+  const bin = path.join(d, 'bin')
+  exe(path.join(w, 'helper'), '#!/bin/sh\necho SANDBOX\n')
+  fs.mkdirSync(bin)
+  fs.symlinkSync(path.join(w, 'helper'), path.join(bin, 'helper'))
+  exe(path.join(d, 'safe/token'), '#!/bin/sh\nhelper 2>/dev/null || echo none\n')
+  const logs = []
+  const ctx = { pathEnv: `${bin}:${d}/safe:/usr/bin:/bin`, roots: [w], home: d, cwd: d, env: {}, log: (m) => logs.push(m) }
+  assert.equal((await runCommand(['token'], ctx)).trim(), 'none')
+  assert.deepEqual(logs, [`PATH: skipped ${bin}: ${bin}/helper goes through ${w}, which the sandbox can write`])
+  // The reason is in the error when the name is found nowhere else.
+  const reason = `; skipped ${bin}: ${bin}/helper goes through ${w}, which the sandbox can write`
+  assert.throws(() => resolveCommand('helper', ctx), (e) => e.message.endsWith(reason) && /with a symlink through such a place/.test(e.message))
+  const filtered = filteredPathInfo(ctx.pathEnv, ctx.roots)
+  assert.throws(() => resolveCommand('helper', { ...ctx, pathEnv: '', filtered }), (e) => e.message.endsWith(reason))
+  assert.equal(resolveCommand('token', { ...ctx, pathEnv: '', filtered }), path.join(d, 'safe/token'))
+})
+
+test('PATH directories are checked on every call, and logged once with onceLog', () => {
+  const d = tmp()
+  const w = path.join(d, 'w')
+  const bin = path.join(d, 'bin')
+  exe(path.join(bin, 'tool'))
+  fs.mkdirSync(w)
+  fs.symlinkSync(path.join(w, 'helper'), path.join(bin, 'helper'))
+  const lines = []
+  const log = onceLog((m) => lines.push(m))
+  assert.equal(filteredPathInfo(bin, [w], log).path, '')
+  assert.equal(filteredPathInfo(bin, [w], log).path, '')
+  assert.equal(lines.length, 1)
+  // Not kept between calls: once the symlink is gone, the directory is used.
+  fs.rmSync(path.join(bin, 'helper'))
+  assert.deepEqual(filteredPathInfo(bin, [w], log), { path: bin, skipped: [] })
+})
+
+test('onceLog passes each line once', () => {
+  const lines = []
+  const log = onceLog((m) => lines.push(m))
+  log('a')
+  log('b')
+  log('a')
+  assert.deepEqual(lines, ['a', 'b'])
 })
 
 test('values are parsed by format', () => {
@@ -495,4 +668,95 @@ test('runFile returns the result of a command that does not read all of its inpu
   const none = await runFile('/bin/sh', ['-c', 'exit 0'])
   assert.equal(none.code, 0)
   assert.equal(none.stdinError, undefined)
+})
+
+test('caCerts leave out duplicates and the standard roots', async () => {
+  const d = tmp()
+  const pem = (body, nl = '\n') => ['-----BEGIN CERTIFICATE-----', ...body, '-----END CERTIFICATE-----'].join(nl)
+  const a = pem(['AAAABBBB', 'CCCC'])
+  const b = pem(['DDDDEEEE'])
+  const c = pem(['FFFFGGGG'])
+  const write = (name, ...blocks) => {
+    fs.writeFileSync(path.join(d, name), blocks.join('\n') + '\n')
+    return { path: path.join(d, name) }
+  }
+  const logs = []
+  const collect = (...caCerts) => collectCaCerts({ caCerts }, { roots: [], home: d, log: (m) => logs.push(m) })
+  // Within an element, between elements, and with other line breaks.
+  assert.deepEqual(
+    await collect(write('1.pem', a, b, a), write('2.pem', pem(['AAAA', 'BBBBCCCC'], '\r\n'), c), write('3.pem', b)),
+    [a, b, c],
+  )
+  // Standard roots.
+  assert.deepEqual(await collect(write('4.pem', rootCertificates[0], a, rootCertificates.at(-1))), [a])
+  assert.deepEqual(await collect(write('5.pem', ...rootCertificates)), [])
+  assert.deepEqual(logs, [])
+})
+
+test('the checks of commands and files see the places of the history', async () => {
+  const d = tmp()
+  const notes = path.join(d, 'notes')
+  exe(path.join(notes, 'bin/tool'), '#!/bin/sh\necho old\n')
+  exe(path.join(d, 'safe/tool'), '#!/bin/sh\necho safe\n')
+  fs.writeFileSync(path.join(notes, 'cfg'), '')
+  const history = { version: 1, extraWrite: [{ dir: notes, files: ['*'] }] }
+  const places = writablePlaces({}, d, history)
+  assert.match(linkChainError(path.join(notes, 'bin/tool'), places), /goes through .*\/notes\/bin, where the sandbox could write before \(extraWrite dir .*\/notes, files \*\)/)
+  assert.match(configFileError(path.join(notes, 'cfg'), places), /where the sandbox could write before/)
+  assert.equal(filteredPath(`${notes}/bin:${d}/safe`, places), `${d}/safe`)
+  assert.equal(resolveCommand('tool', { pathEnv: `${notes}/bin:${d}/safe`, roots: places, home: d }), path.join(d, 'safe/tool'))
+  const logs = []
+  fs.writeFileSync(path.join(notes, 'ca.pem'), '')
+  await collectCaCerts({ caCerts: [{ path: path.join(notes, 'ca.pem') }] }, { roots: places, home: d, log: (m) => logs.push(m) })
+  assert.match(logs[0], /caCerts\[0\]: .*where the sandbox could write before/)
+})
+
+test('runCommand reads the history again for each run', async () => {
+  const d = tmp()
+  const notes = path.join(d, 'notes')
+  exe(path.join(notes, 'bin/tool'), '#!/bin/sh\nprintf "%s" "$PATH"\n')
+  exe(path.join(d, 'safe/env'), '#!/bin/sh\n')
+  let history = { version: 1, extraWrite: [] }
+  const ctx = { pathEnv: `${notes}/bin:${d}/safe`, roots: writablePlaces({}, d, history), readHistory: () => history, home: d, cwd: d, env: {} }
+  assert.equal(await runCommand(['tool'], ctx), `${notes}/bin:${d}/safe`)
+  // An entry added since the start: the command and the PATH of the child.
+  history = { version: 1, extraWrite: [{ dir: notes, files: ['bin'] }] }
+  assert.throws(() => runCommand(['tool'], ctx), /not found in PATH/)
+  assert.throws(() => runCommand([path.join(notes, 'bin/tool')], ctx), /where the sandbox could write before/)
+  // The history cannot be read: this run fails.
+  ctx.readHistory = () => {
+    throw new Error('cannot use the history')
+  }
+  assert.throws(() => runCommand([path.join(d, 'safe/env')], ctx), /cannot use the history/)
+})
+
+test('PATH directories in which the history let the sandbox create files are skipped, whatever is in them', () => {
+  const d = tmp()
+  const notes = path.join(d, 'notes')
+  const bin = path.join(notes, 'bin')
+  fs.mkdirSync(bin, { recursive: true })
+  exe(path.join(d, 'safe/tool'))
+  fs.mkdirSync(path.join(d, 'foo'))
+  fs.symlinkSync(path.join(bin, 'sub'), path.join(d, 'foo/link'))
+  fs.mkdirSync(path.join(bin, 'sub'))
+  const places = (dir, files) => writablePlaces({}, d, { version: 1, extraWrite: [{ dir, files }] })
+  const logs = []
+  // The recorded dir itself, empty now: the sandbox could create a command there later.
+  const r = filteredPathInfo(`${bin}:${d}/safe`, places(bin, ['*']), (m) => logs.push(m))
+  assert.equal(r.path, `${d}/safe`)
+  assert.equal(r.skipped[0].reason, `${bin} is ${bin}, in which the sandbox could create files before (extraWrite dir ${bin}, files *); move it out of PATH, or if you have checked what is there, remove ${historyPath(d)} to forget the earlier entries`)
+  assert.equal(logs.length, 1)
+  // Below the recorded dir, with the first segments of a longer pattern.
+  assert.equal(filteredPath(`${bin}:${d}/safe`, places(notes, ['b*/*'])), `${d}/safe`)
+  assert.equal(filteredPath(`${bin}:${d}/safe`, places(notes, ['x/*'])), `${bin}:${d}/safe`)
+  // Patterns naming only what is below the dir's entries: kept (srt allows
+  // nothing directly in it). No pattern: kept.
+  assert.equal(filteredPath(`${notes}:${d}/safe`, places(notes, ['*/x'])), `${notes}:${d}/safe`)
+  assert.equal(filteredPath(`${bin}:${d}/safe`, places(notes, ['bin/sub/*'])), `${bin}:${d}/safe`)
+  assert.equal(filteredPath(`${bin}:${d}/safe`, places(bin, ['sub/*'])), `${bin}:${d}/safe`)
+  assert.equal(filteredPath(`${notes}:${d}/safe`, places(notes, [])), `${notes}:${d}/safe`)
+  // ".." after a symlink is taken as the OS takes it: foo/link/.. is bin.
+  assert.equal(filteredPath(`${d}/foo/link/..:${d}/safe`, places(bin, ['*.sh'])), `${d}/safe`)
+  // Without the history: kept.
+  assert.equal(filteredPath(`${bin}:${d}/safe`, writablePlaces({}, d, { version: 1, extraWrite: [] })), `${bin}:${d}/safe`)
 })

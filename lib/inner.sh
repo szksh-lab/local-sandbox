@@ -25,4 +25,15 @@ add_git_config credential.helper ""
 add_git_config gpg.program "$lib_dir/gpg-sign"
 export GIT_CONFIG_COUNT=$n
 
+# The cleanup process (reaper.pl), before the command: it ends the processes
+# of this sandbox when the launcher says so. fd 3 is its socket to the
+# launcher. It returns once ready; a failure leaves the command to run (the
+# launcher warns). By absolute paths, with no environment: the sandbox can
+# write directories in PATH.
+if [ -n "${SBX_LAUNCHER_PID:-}" ] && { : >&3; } 2>/dev/null; then
+  /usr/bin/env -i /usr/bin/perl "$lib_dir/reaper.pl" "$SBX_LAUNCHER_PID" "${SBX_MARKER:-}" </dev/null >/dev/null 2>&1 || true
+fi
+unset SBX_LAUNCHER_PID SBX_MARKER
+exec 3>&-
+
 exec "$@"

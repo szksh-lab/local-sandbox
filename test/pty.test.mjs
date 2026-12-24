@@ -5,7 +5,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { Relay, foregroundOf, loadNative, openPty, ptyStdio } from '../lib/pty.mjs'
+import { TermFilter } from '../lib/term-filter.mjs'
+import { Relay, foregroundOf, loadNative, nativePath, nonPtyPlan, openPty, ptyStdio, setOutputOnly } from '../lib/pty.mjs'
 
 const srcDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 
@@ -23,74 +24,41 @@ test('foregroundOf compares the process group with the terminal foreground group
   assert.equal(foregroundOf('0 0'), false)
 })
 
-// A stand-in for the user's terminal: stdin (pause, resume), stdout (write,
-// resize, its size) and the mode (raw or not, the foreground).
+// A stand-in for the user's terminal: stdin (setRawMode) and stdout (write, resize).
 class FakeInput extends EventEmitter {
-  paused = true
-  pause() {
-    this.paused = true
+  raw = []
+  setRawMode(v) {
+    this.raw.push(v)
   }
-  resume() {
-    this.paused = false
-  }
+  pause() {}
+  resume() {}
 }
 class FakeOutput extends EventEmitter {
   chunks = []
   columns = 100
   rows = 30
-  // The size of the terminal now, which columns and rows show only after
-  // _refreshSize (as node's tty.WriteStream).
-  real = undefined
   write(d) {
     this.chunks.push(Buffer.from(d))
     return true
-  }
-  _refreshSize() {
-    if (this.real) [this.columns, this.rows] = this.real
   }
   text() {
     return Buffer.concat(this.chunks).toString()
   }
 }
-class FakeTerm {
-  foreground = true
-  // 'raw' and 'restore', in order.
-  calls = []
-  save() {
-    return 'gfmt1:saved=1'
-  }
-  setRaw() {
-    this.calls.push('raw')
-    return true
-  }
-  restore(saved) {
-    assert.equal(saved, 'gfmt1:saved=1')
-    this.calls.push('restore')
-    return true
-  }
-  isForeground() {
-    return this.foreground
-  }
-}
 
-function run(script, { foreground = true } = {}) {
-  const native = loadNative(srcDir)
+function run(script, { input = [] } = {}) {
+  const native = loadNative(nativePath(srcDir))
   const pty = openPty(native, { cols: 90, rows: 25 })
   const stdin = new FakeInput()
   const stdout = new FakeOutput()
-  const term = new FakeTerm()
-  term.foreground = foreground
-  const relay = new Relay({ native, master: pty.master, input: stdin, output: stdout, term })
+  const relay = new Relay({ native, master: pty.master, input: stdin, output: stdout })
   const child = spawn('/bin/bash', ['-c', script], { stdio: ptyStdio(true, pty.slave), detached: true })
   fs.closeSync(pty.slave)
-  return { stdin, stdout, term, relay, child }
+  return { stdin, stdout, relay, child }
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-const exitOf = (child) => new Promise((resolve) => child.on('exit', resolve))
-
 test('relays input and output through a pty that is the controlling terminal', { skip: process.platform !== 'darwin' }, async () => {
-  const { stdin, stdout, term, relay, child } = run('tty >/dev/null && echo tty-ok; [ -t 0 ] && [ -t 1 ] && echo isatty; read x; echo "got:$x"; stty size')
+  const { stdin, stdout, relay, child } = run('tty >/dev/null && echo tty-ok; [ -t 0 ] && [ -t 1 ] && echo isatty; read x; echo "got:$x"; stty size')
   relay.start()
   setTimeout(() => stdin.emit('data', Buffer.from('hello\n')), 200)
   const code = await new Promise((resolve) => child.on('exit', resolve))
@@ -101,9 +69,8 @@ test('relays input and output through a pty that is the controlling terminal', {
   assert.match(out, /tty-ok/)
   assert.match(out, /isatty/)
   assert.match(out, /got:hello/)
-  // The size of the terminal (100x30), given when the relay starts.
-  assert.match(out, /30 100/)
-  assert.deepEqual(term.calls, ['raw', 'restore'])
+  assert.match(out, /25 90/)
+  assert.deepEqual(stdin.raw, [true, false])
 })
 
 test('Ctrl-C through the pty signals the command', { skip: process.platform !== 'darwin' }, async () => {
@@ -147,95 +114,91 @@ test('a large paste is relayed to a program that reads it late', { skip: process
 })
 
 test('the terminal leaves raw mode when the command lets the pty go but keeps running', { skip: process.platform !== 'darwin' }, async () => {
-  const { term, relay, child } = run('exec </dev/null >/dev/null 2>&1; sleep 1')
+  const { stdin, relay, child } = run('exec </dev/null >/dev/null 2>&1; sleep 1')
   relay.start()
   await relay.waitEnd(1000)
   // The pty ended while the command still runs.
   assert.equal(child.exitCode, null)
-  assert.deepEqual(term.calls, ['raw', 'restore'])
+  assert.deepEqual(stdin.raw, [true, false])
   await new Promise((resolve) => child.on('exit', resolve))
   await relay.close()
-  assert.deepEqual(term.calls, ['raw', 'restore'])
+  assert.deepEqual(stdin.raw, [true, false])
 })
 
-test('suspend holds the keys and leaves raw mode; resume sends them and the new size', { skip: process.platform !== 'darwin' }, async () => {
-  const { stdin, stdout, term, relay, child } = run('read x; echo "got:$x"; stty size')
+test('nonPtyPlan gives /dev/null for a terminal stdin and output ptys for terminal outputs', () => {
+  const t = (rdev) => ({ isTTY: true, rdev })
+  const no = { isTTY: false }
+  // sbx make & (all on one terminal): one pty for stdout and stderr.
+  assert.deepEqual(nonPtyPlan({ stdin: t(5), stdout: t(5), stderr: t(5) }), { stdin: 'ignore', stdout: 0, stderr: 0, ptys: [{ fd: 1 }] })
+  // sbx git log | less: stderr alone, relayed to the launcher's stderr.
+  assert.deepEqual(nonPtyPlan({ stdin: t(5), stdout: no, stderr: t(5) }), { stdin: 'ignore', stdout: 'inherit', stderr: 0, ptys: [{ fd: 2 }] })
+  // echo x | sbx cmd
+  assert.deepEqual(nonPtyPlan({ stdin: no, stdout: t(5), stderr: t(5) }), { stdin: 'inherit', stdout: 0, stderr: 0, ptys: [{ fd: 1 }] })
+  // stderr on another terminal: a pty each.
+  assert.deepEqual(nonPtyPlan({ stdin: no, stdout: t(5), stderr: t(6) }), { stdin: 'inherit', stdout: 0, stderr: 1, ptys: [{ fd: 1 }, { fd: 2 }] })
+  // No terminal: no pty.
+  assert.deepEqual(nonPtyPlan({ stdin: no, stdout: no, stderr: no }), { stdin: 'inherit', stdout: 'inherit', stderr: 'inherit', ptys: [] })
+  assert.deepEqual(nonPtyPlan({ stdin: t(5), stdout: no, stderr: no }), { stdin: 'ignore', stdout: 'inherit', stderr: 'inherit', ptys: [] })
+})
+
+function runOutput(script, { size = { columns: 90, rows: 25 }, onResize, filter } = {}) {
+  const native = loadNative(nativePath(srcDir))
+  const pty = openPty(native, { cols: size.columns, rows: size.rows, mode: 'w' })
+  setOutputOnly(pty.slave)
+  const stdout = new FakeOutput()
+  const relay = new Relay({ native, master: pty.master, output: stdout, size, onResize, filter })
+  const child = spawn('/bin/bash', ['-c', script], { stdio: ['ignore', pty.slave, pty.slave], detached: true })
+  fs.closeSync(pty.slave)
+  return { stdout, relay, child }
+}
+
+test('an output pty passes the bytes as they are, cannot be read, and is no controlling terminal', { skip: process.platform !== 'darwin' }, async () => {
+  const { stdout, relay, child } = runOutput(
+    '[ -t 1 ] && echo isatty; stty size <&1; printf "a\\nb\\n"; read -t 1 x <&2 || echo read-failed; (exec 3</dev/tty) 2>/dev/null || echo no-ctty',
+  )
   relay.start()
-  relay.suspend()
-  assert.equal(relay.suspended, true)
-  assert.equal(stdin.paused, true)
-  assert.deepEqual(term.calls, ['raw', 'restore'])
-  // A key read before suspend would be queued; one emitted now has no listener.
-  stdin.emit('data', Buffer.from('lost\n'))
-  // The terminal was resized while the launcher was stopped (no resize event).
-  stdout.real = [70, 22]
-  await sleep(100)
-  assert.equal(relay.resume(), true)
-  assert.equal(relay.suspended, false)
-  assert.equal(stdin.paused, false)
-  stdin.emit('data', Buffer.from('kept\n'))
-  await exitOf(child)
+  const code = await new Promise((resolve) => child.on('exit', resolve))
   await relay.waitEnd(1000)
+  // Without input, ending the pty and closing do not touch an input.
   await relay.close()
+  assert.equal(code, 0)
   const out = stdout.text()
-  assert.match(out, /got:kept/)
-  assert.doesNotMatch(out, /lost/)
-  assert.match(out, /22 70/)
-  assert.deepEqual(term.calls, ['raw', 'restore', 'raw', 'restore'])
+  assert.match(out, /isatty\n/)
+  assert.match(out, /25 90\n/)
+  assert.match(out, /a\nb\n/)
+  assert.doesNotMatch(out, /\r/)
+  assert.match(out, /read-failed/)
+  assert.match(out, /no-ctty/)
 })
 
-test('resume twice relays each key once', { skip: process.platform !== 'darwin' }, async () => {
-  const { stdin, stdout, relay, child } = run('read x; echo "got:$x"')
+test('an output pty is resized, and onResize is called only when the size changes', { skip: process.platform !== 'darwin' }, async () => {
+  let resized = 0
+  const { stdout, relay, child } = runOutput('sleep 0.6; stty size <&1', { onResize: () => resized++ })
   relay.start()
-  relay.suspend()
-  assert.equal(relay.resume(), true)
-  assert.equal(relay.resume(), true)
-  stdin.emit('data', Buffer.from('ab\n'))
-  await exitOf(child)
+  relay.resize({ columns: 90, rows: 25 })
+  assert.equal(resized, 0)
+  stdout.columns = 50
+  stdout.rows = 20
+  stdout.emit('resize')
+  assert.equal(resized, 1)
+  relay.resize({ columns: 50, rows: 20 })
+  assert.equal(resized, 1)
+  const code = await new Promise((resolve) => child.on('exit', resolve))
   await relay.waitEnd(1000)
   await relay.close()
-  assert.match(stdout.text(), /got:ab\r?\n/)
+  assert.equal(code, 0)
+  assert.match(stdout.text(), /20 50/)
 })
 
-test('queued keys keep going to the pty while suspended, without reading the terminal', { skip: process.platform !== 'darwin' }, async () => {
-  const { stdin, stdout, relay, child } = run('stty raw -echo; sleep 1; head -c 300000 | wc -c')
+test('an output pty with a filter writes only what the filter passes', { skip: process.platform !== 'darwin' }, async () => {
+  const filter = new TermFilter()
+  // A query, colored text, and an OSC split by a pause (two reads), never ended.
+  const { stdout, relay, child } = runOutput("printf 'a\\033[6nb\\033[31mc\\033[m\\n\\033]0;'; sleep 0.2; printf 'title\\n'", { filter })
   relay.start()
-  // After stty raw: a line of the cooked mode holds only 1024 bytes.
-  await sleep(200)
-  stdin.emit('data', Buffer.alloc(300000, 'a'))
-  relay.suspend()
-  // The queue flows into the pty, but stdin stays paused.
-  const timer = setInterval(() => assert.equal(stdin.paused, true), 20)
-  await exitOf(child)
-  clearInterval(timer)
+  const code = await new Promise((resolve) => child.on('exit', resolve))
   await relay.waitEnd(1000)
   await relay.close()
-  assert.match(stdout.text(), /300000/)
-})
-
-test('in the background the relay starts with the input held and the terminal as it is', { skip: process.platform !== 'darwin' }, async () => {
-  const { stdin, stdout, term, relay, child } = run('read -t 2 x; echo "got:${x:-none}"', { foreground: false })
-  relay.start()
-  assert.equal(relay.suspended, true)
-  assert.equal(stdin.paused, true)
-  // resume() needs the foreground.
-  assert.equal(relay.resume(), false)
-  await exitOf(child)
-  await relay.waitEnd(1000)
-  await relay.close()
-  assert.match(stdout.text(), /got:none/)
-  assert.deepEqual(term.calls, [])
-})
-
-test('drain waits until the output is quiet, at most a moment', { skip: process.platform !== 'darwin' }, async () => {
-  const { stdout, relay, child } = run('echo first; sleep 0.05; echo second; sleep 2')
-  relay.start()
-  await sleep(10)
-  const t = Date.now()
-  await relay.drain()
-  assert.ok(Date.now() - t <= 400)
-  child.kill('SIGKILL')
-  await exitOf(child)
-  await relay.close()
-  assert.match(stdout.text(), /first/)
+  assert.equal(code, 0)
+  assert.equal(stdout.text(), 'ab\x1b[31mc\x1b[m\n')
+  assert.deepEqual(filter.stats(), { count: 2, samples: ['\\x1B[6n', '\\x1B]0;title\\x0A'] })
 })

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -30,5 +32,83 @@ test('fails without SBX_PATH and does not run the command', () => {
     assert.equal(r.status, 1)
     assert.equal(r.stdout, '')
     assert.match(r.stderr, /SBX_PATH is not set/)
+  }
+})
+
+// These run outside a sandbox, where the real reaper.pl must never run: they
+// use a copy of inner.sh next to a fake reaper.pl, which only records that it
+// started (and its arguments). reaper.pl itself is tested in sandboxes in
+// reaper.test.mjs.
+const fakeLib = () => {
+  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'inner-test-')))
+  fs.copyFileSync(innerSh, path.join(d, 'inner.sh'))
+  fs.writeFileSync(path.join(d, 'reaper.pl'), 'open(my $f, ">>", (__FILE__ =~ s{[^/]+$}{}r) . "started") or die; print $f join("|", @ARGV), "\n";\n')
+  return d
+}
+const runFake = (d, env, fd3, ...args) =>
+  spawnSync('/bin/bash', [path.join(d, 'inner.sh'), ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe', ...(fd3 ? ['pipe'] : [])] })
+const started = (d) => (fs.existsSync(path.join(d, 'started')) ? fs.readFileSync(path.join(d, 'started'), 'utf8') : undefined)
+const fd3State = '{ : >&3; } 2>/dev/null && echo open || echo closed; echo "${SBX_LAUNCHER_PID-unset} ${SBX_MARKER-unset}"'
+const base = { PATH: '/usr/bin:/bin', SBX_PATH: '/usr/bin:/bin' }
+
+test('starts the cleanup process with the launcher pid and the marker, and hides fd 3 and the variables from the command', () => {
+  const d = fakeLib()
+  try {
+    const r = runFake(d, { ...base, SBX_LAUNCHER_PID: '123', SBX_MARKER: '/m/local-sandbox' }, true, '/bin/bash', '-c', fd3State)
+    assert.equal(r.stderr, '')
+    assert.equal(r.status, 0)
+    assert.equal(r.stdout, 'closed\nunset unset\n')
+    assert.equal(started(d), '123|/m/local-sandbox\n')
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true })
+  }
+})
+
+test('starts the cleanup process without SBX_MARKER (set -u)', () => {
+  const d = fakeLib()
+  try {
+    const r = runFake(d, { ...base, SBX_LAUNCHER_PID: '123' }, true, '/bin/bash', '-c', 'echo ran')
+    assert.equal(r.status, 0)
+    assert.equal(r.stdout, 'ran\n')
+    assert.equal(started(d), '123|\n')
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true })
+  }
+})
+
+test('does not start the cleanup process without SBX_LAUNCHER_PID, and closes fd 3', () => {
+  const d = fakeLib()
+  try {
+    const r = runFake(d, { ...base, SBX_MARKER: '/x' }, true, '/bin/bash', '-c', fd3State)
+    assert.equal(r.stderr, '')
+    assert.equal(r.status, 0)
+    assert.equal(r.stdout, 'closed\nunset unset\n')
+    assert.equal(started(d), undefined)
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true })
+  }
+})
+
+test('does not start the cleanup process without fd 3', () => {
+  const d = fakeLib()
+  try {
+    const r = runFake(d, { ...base, SBX_LAUNCHER_PID: '123' }, false, '/bin/bash', '-c', fd3State)
+    assert.equal(r.status, 0)
+    assert.equal(r.stdout, 'closed\nunset unset\n')
+    assert.equal(started(d), undefined)
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true })
+  }
+})
+
+test('runs the command when the cleanup process fails', () => {
+  const d = fakeLib()
+  try {
+    fs.writeFileSync(path.join(d, 'reaper.pl'), 'exit 3;\n')
+    const r = runFake(d, { ...base, SBX_LAUNCHER_PID: '123' }, true, '/bin/bash', '-c', 'echo ran')
+    assert.equal(r.status, 0)
+    assert.equal(r.stdout, 'ran\n')
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true })
   }
 })

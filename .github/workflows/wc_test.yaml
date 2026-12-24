@@ -1,6 +1,7 @@
 ---
-# Run the unit tests that need no macOS. The rest is run on a Mac by hand (see
-# "Test" in README), because macOS runners are often not available.
+# Run the unit tests that need no macOS, and lint. The rest of the tests is run on
+# a Mac by hand (see "Test" in README), because macOS runners are often not
+# available.
 name: test (workflow_call)
 on: workflow_call
 permissions: {}
@@ -26,3 +27,12 @@ jobs:
           sudo sysctl -w kernel.core_pattern=core
           ulimit -c 0
           bun test
+
+  test-workflow:
+    # renovate-config-validator, ghalint, and typos
+    uses: suzuki-shunsuke/test-workflow/.github/workflows/test.yaml@0b89b9b4314282810bc944364380568708208eaa # v0.0.2
+    with:
+      aqua_version: v2.66.7
+    permissions:
+      contents: read
+      pull-requests: read

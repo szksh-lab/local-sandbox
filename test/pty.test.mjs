@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { TermFilter } from '../lib/term-filter.mjs'
-import { Relay, foregroundOf, loadNative, nativePath, nonPtyPlan, openPty, ptyStdio, setOutputOnly, terminalGone } from '../lib/pty.mjs'
+import { Relay, foregroundOf, loadNative, mayWriteTerminal, nativePath, nonPtyPlan, openPty, ptyStdio, readTostop, setOutputOnly, terminalGone, tostopOf } from '../lib/pty.mjs'
 
 const srcDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 
@@ -22,6 +23,51 @@ test('foregroundOf compares the process group with the terminal foreground group
   assert.equal(foregroundOf('  123     0\n'), false)
   assert.equal(foregroundOf(''), false)
   assert.equal(foregroundOf('0 0'), false)
+})
+
+test('tostopOf reads tostop in the output of stty -a', () => {
+  const lflags = (t) => `speed 9600 baud; 24 rows; 80 columns;\nlflags: icanon isig iexten echo echoe -echok echoke -echonl echoctl\n\t-echoprt -altwerase -noflsh ${t} -flusho pendin -nokerninfo\n\t-extproc\niflags: -istrip icrnl\n`
+  assert.equal(tostopOf(lflags('tostop')), true)
+  assert.equal(tostopOf(lflags('-tostop')), false)
+  assert.equal(tostopOf('lflags: icanon isig\n'), undefined)
+  assert.equal(tostopOf(''), undefined)
+  assert.equal(tostopOf(undefined), undefined)
+})
+
+test('mayWriteTerminal: not a terminal or the foreground, or the background with -tostop', () => {
+  const never = () => assert.fail('not asked')
+  assert.equal(mayWriteTerminal({ isTTY: false, isForeground: never, readTostop: never }), true)
+  assert.equal(mayWriteTerminal({ isTTY: true, isForeground: () => true, readTostop: never }), true)
+  assert.equal(mayWriteTerminal({ isTTY: true, isForeground: () => false, readTostop: () => false }), true)
+  assert.equal(mayWriteTerminal({ isTTY: true, isForeground: () => false, readTostop: () => true }), false)
+  // The settings cannot be read: being stopped is worse than a lost line.
+  assert.equal(mayWriteTerminal({ isTTY: true, isForeground: () => false, readTostop: () => undefined }), false)
+})
+
+test('readTostop reads tostop of the terminal on fd, and undefined for no terminal', { skip: process.platform !== 'darwin' }, () => {
+  const native = loadNative(nativePath(srcDir))
+  const pty = openPty(native, { cols: 80, rows: 24 })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tostop-'))
+  const file = fs.openSync(path.join(dir, 'f'), 'w')
+  try {
+    assert.equal(spawnSync('/bin/stty', ['tostop'], { stdio: [pty.slave, 'ignore', 'ignore'] }).status, 0)
+    assert.equal(readTostop(pty.slave), true)
+    assert.equal(spawnSync('/bin/stty', ['-tostop'], { stdio: [pty.slave, 'ignore', 'ignore'] }).status, 0)
+    assert.equal(readTostop(pty.slave), false)
+    // A write-only descriptor of the terminal (as `2>/dev/tty`).
+    const wo = fs.openSync(pty.path, 'w')
+    try {
+      assert.equal(readTostop(wo), false)
+    } finally {
+      fs.closeSync(wo)
+    }
+    assert.equal(readTostop(file), undefined)
+  } finally {
+    fs.closeSync(file)
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.closeSync(pty.slave)
+    fs.closeSync(pty.master)
+  }
 })
 
 // A stand-in for the user's terminal: stdin (setRawMode) and stdout (write,
@@ -339,12 +385,12 @@ test('nonPtyPlan gives /dev/null for a terminal stdin and output ptys for termin
   assert.deepEqual(nonPtyPlan({ stdin: t(5), stdout: no, stderr: no }), { stdin: 'ignore', stdout: 'inherit', stderr: 'inherit', ptys: [] })
 })
 
-function runOutput(script, { size = { columns: 90, rows: 25 }, onResize, filter, delay } = {}) {
+function runOutput(script, { size = { columns: 90, rows: 25 }, onResize, filter, delay, mayWriteRestore } = {}) {
   const native = loadNative(nativePath(srcDir))
   const pty = openPty(native, { cols: size.columns, rows: size.rows, mode: 'w' })
   setOutputOnly(pty.slave)
   const stdout = new FakeOutput({ delay })
-  const relay = new Relay({ native, master: pty.master, output: stdout, size, onResize, filter })
+  const relay = new Relay({ native, master: pty.master, output: stdout, size, onResize, filter, mayWriteRestore })
   const child = spawn('/bin/bash', ['-c', script], { stdio: ['ignore', pty.slave, pty.slave], detached: true })
   fs.closeSync(pty.slave)
   return { stdout, relay, child }
@@ -444,6 +490,33 @@ test('an output pty with a filter sets back the states the command left changed 
   // Closing again writes nothing more.
   assert.deepEqual(await relay.close(), { restored: ['sgr'], error: undefined })
   assert.equal(stdout.text(), 'a\x1b[31mb\x1b[0m')
+})
+
+test('an output pty with a filter does not set the states back when mayWriteRestore says no', { skip: process.platform !== 'darwin' }, async () => {
+  const filter = new TermFilter()
+  let asked = 0
+  const mayWriteRestore = () => {
+    asked++
+    return false
+  }
+  const { stdout, relay, child } = runOutput("printf 'a\\033[31mb'", { filter, mayWriteRestore })
+  relay.start()
+  const code = await new Promise((resolve) => child.on('exit', resolve))
+  await relay.waitEnd(1000)
+  assert.deepEqual(await relay.close(), { restored: ['sgr'], skipped: true })
+  assert.equal(code, 0)
+  assert.equal(stdout.text(), 'a\x1b[31mb')
+  assert.equal(asked, 1)
+})
+
+test('an output pty with a filter does not ask mayWriteRestore when there is nothing to set back', { skip: process.platform !== 'darwin' }, async () => {
+  const filter = new TermFilter()
+  const { stdout, relay, child } = runOutput("printf 'a\\n'", { filter, mayWriteRestore: () => assert.fail('not asked') })
+  relay.start()
+  await new Promise((resolve) => child.on('exit', resolve))
+  await relay.waitEnd(1000)
+  assert.deepEqual(await relay.close(), { restored: [] })
+  assert.equal(stdout.text(), 'a\n')
 })
 
 test('an output pty with a filter writes nothing more when the command set the states back', { skip: process.platform !== 'darwin' }, async () => {

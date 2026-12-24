@@ -171,12 +171,49 @@ want "pty: Ctrl-C" {int[\r\n]}
 expect "outer> "
 send "echo code=\$? same=\$(\[ \"\$(stty -g)\" = \"\$before\" \] && echo yes || echo no)\r"
 want "pty: exit code and terminal settings" {code=7 same=yes[\r\n]}
+send "$env(SBX) /bin/bash --norc --noprofile -c 'echo started; read x; echo got:\$x; exit 5'\r"
+want "pty: Ctrl-Z starts" {started[\r\n]}
+send "\032"
+# Not "Stopped (tty output)" or "(tty input)": stopped by Ctrl-Z itself.
+want "pty: Ctrl-Z stops the job" {Stopped +[^ (\r\n][^\r\n]*[\r\n]+outer> }
+send "fg\r"
+send "after\r"
+want "pty: fg resumes it with the keys" {got:after[\r\n]}
+expect "outer> "
+send "echo code=\$? same=\$(\[ \"\$(stty -g)\" = \"\$before\" \] && echo yes || echo no)\r"
+want "pty: exit code and terminal settings after Ctrl-Z" {code=5 same=yes[\r\n]}
+# A signal to the launcher reaches the command, which handles it and ends
+# with its own code (pty-session in between is not ended by it).
+send "$env(SBX) /bin/bash --norc --noprofile -c 'trap \"echo got-term; sleep 1; exit 9\" TERM; echo term-ready; while :; do sleep 0.2; done'\r"
+want "pty: TERM starts" {term-ready[\r\n]}
+exec /usr/bin/pkill -TERM -f {libexec/local-sandbox launcher .*term-ready}
+want "pty: TERM reaches the command" {got-term[\r\n]}
+expect "outer> "
+send "echo code=\$?\r"
+want "pty: the command's exit code after TERM" {code=9[\r\n]}
+# In the background the launcher must neither stop (SIGTTOU) nor put its
+# terminal settings over the outer shell's when it exits.
+send "$env(SBX) /bin/bash --norc --noprofile -c 'echo started; sleep 2; exit 6'\r"
+want "pty: bg starts" {started[\r\n]}
+send "\032"
+expect "outer> "
+send "bg; stty -echo; sleep 6; stty -a | grep -o -- '-echo ' | head -1; stty echo\r"
+want "pty: bg ends with its code, the outer settings kept" {Exit 6[^\r\n]*[\r\n]+(.*[\r\n]+)?-echo }
+expect "outer> "
+send "$env(SBX) /bin/bash --norc --noprofile -c 'echo started; sleep 30'\r"
+want "pty: kill starts" {started[\r\n]}
+send "\032"
+expect "outer> "
+# jobs-\$((1+1)): the echo of the typed line does not match jobs-2.
+send "kill %1; sleep 3; jobs; echo jobs-\$((1+1))\r"
+# The job's end, then nothing more from jobs (no launcher left stopped).
+want "pty: kill %1 of a stopped job ends it, and no job is left" {(Terminated|Exit 143)[^\r\n]*[\r\n]+jobs-2[\r\n]}
 send "exit\r"
 expect eof
 EOF
 pty_out=$(run /usr/bin/env SBX="$install/bin/sbx" /usr/bin/expect -f "$tmp/pty.exp" 2>&1 || true)
 grep '^RESULT' <<<"$pty_out" | sed 's/^RESULT //' || true
-if [ "$(grep -c '^RESULT ok' <<<"$pty_out")" != 8 ]; then
+if [ "$(grep -c '^RESULT ok' <<<"$pty_out")" != 19 ]; then
   echo "FAIL interactive: [$pty_out]"
   failed=1
 fi

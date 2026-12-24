@@ -294,8 +294,12 @@ for (const sig of SIGNALS) {
     fs.mkdirSync(lock)
     let sentAt
     const r = await runChild(lock, { readyBefore: true }, (child) => {
-      sentAt = Date.now()
-      child.kill(sig)
+      // ready comes just before withLock: give the child time to start
+      // waiting, or the signal may come before withLock and test nothing.
+      setTimeout(() => {
+        sentAt = Date.now()
+        child.kill(sig)
+      }, 300)
     })
     // Deferred until the timeout instead, it would take LONG.
     assert.ok(Date.now() - sentAt < LONG / 2)

@@ -61,6 +61,10 @@ int main(int argc, char **argv) {
 
   pid_t child = fork();
   if (child < 0) fail("fork");
+#ifdef PTY_SESSION_TEST_DELAY_US
+  // Tests only: let the program run (and end) before the parent goes on.
+  if (child > 0) usleep(PTY_SESSION_TEST_DELAY_US);
+#endif
   if (child == 0) {
     // The parent does the same: whichever runs first, the group exists and
     // has the foreground before the program runs.
@@ -76,7 +80,9 @@ int main(int argc, char **argv) {
     _exit(127);
   }
   close(REAPER);
-  if (setpgid(child, child) < 0 && errno != EACCES) fail("setpgid");
+  // EACCES: the child has exec'd (it did setpgid itself). ESRCH: it has
+  // already ended (a zombie keeps its group, and tcsetpgrp still works).
+  if (setpgid(child, child) < 0 && errno != EACCES && errno != ESRCH) fail("setpgid");
   if (tcsetpgrp(STDIN_FILENO, child) < 0) fail("cannot give the pty to the program");
   // The program has the foreground: keys no longer reach this process.
   signal(SIGINT, SIG_DFL);

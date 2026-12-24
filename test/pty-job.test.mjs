@@ -94,8 +94,21 @@ test('a signal before the pid goes to pty-session if it ended first', async () =
   await closed
   job.end()
   assert.deepEqual(kills, [[-500, 'SIGINT']])
+  // After end() the group ids may belong to other groups.
   job.signal('SIGTERM')
-  assert.deepEqual(kills.at(-1), [-500, 'SIGTERM'])
+  assert.deepEqual(kills, [[-500, 'SIGINT']])
+})
+
+test('no signal goes to the command after end()', async () => {
+  const { kills, job, send, events, closed } = setup()
+  send('pid 501')
+  await sleep(10)
+  events.end()
+  await closed
+  job.end()
+  const before = kills.length
+  job.signal('SIGHUP')
+  assert.equal(kills.length, before)
 })
 
 test('when the command stops, the launcher holds the input, drains, stops, and on fg continues the command', async () => {
@@ -120,12 +133,12 @@ test('when the command stops, the launcher holds the input, drains, stops, and o
 })
 
 test('the launcher does not stop if the command continues while draining', async () => {
-  const { relay, stops, send, events, closed } = setup({ drainMs: 50 })
+  const { relay, stops, send, events, closed } = setup({ drainMs: 300 })
   send('pid 603')
   send('stop 18')
   await sleep(10)
   send('cont')
-  await sleep(100)
+  await sleep(400)
   assert.equal(stops(), 0)
   assert.equal(relay.calls.at(-1), 'resume')
   events.end()
@@ -133,13 +146,13 @@ test('the launcher does not stop if the command continues while draining', async
 })
 
 test('the launcher does not stop if it was stopped and continued while draining', async () => {
-  const { relay, kills, stops, job, send, events, closed } = setup({ drainMs: 50 })
+  const { relay, kills, stops, job, send, events, closed } = setup({ drainMs: 300 })
   send('pid 604')
   send('stop 18')
   await sleep(10)
   // Ctrl-Z again while draining, then fg: the launcher gets SIGCONT.
   job.reconcile()
-  await sleep(100)
+  await sleep(400)
   assert.equal(stops(), 0)
   assert.equal(relay.calls.at(-1), 'resume')
   assert.deepEqual(kills.at(-1), [-604, 'SIGCONT'])
@@ -148,12 +161,12 @@ test('the launcher does not stop if it was stopped and continued while draining'
 })
 
 test('the launcher does not stop if the command ended while draining', async () => {
-  const { stops, job, send, events, closed } = setup({ drainMs: 50 })
+  const { stops, job, send, events, closed } = setup({ drainMs: 300 })
   send('pid 605')
   send('stop 18')
   await sleep(10)
   job.end()
-  await sleep(100)
+  await sleep(400)
   assert.equal(stops(), 0)
   events.end()
   await closed

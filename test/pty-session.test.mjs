@@ -12,23 +12,26 @@ const srcDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 const hasClang = process.platform === 'darwin' && spawnSync('/usr/bin/xcode-select', ['-p'], { stdio: 'ignore' }).status === 0
 const skip = !hasClang && 'needs macOS and the Command Line Tools'
 
-let helper
-function compiled() {
-  if (helper === undefined) {
-    helper = path.join(makeTmpdir('pty-session-test-'), 'pty-session')
-    const r = spawnSync('/usr/bin/clang', ['-O2', '-Wall', '-Werror', '-o', helper, path.join(srcDir, 'lib/pty-session.c')], { encoding: 'utf8' })
+const helpers = new Map()
+// `defines`: e.g. ['-DPTY_SESSION_TEST_DELAY_US=300000'].
+function compiled(defines = []) {
+  const key = defines.join(' ')
+  if (!helpers.has(key)) {
+    const file = path.join(makeTmpdir('pty-session-test-'), 'pty-session')
+    const r = spawnSync('/usr/bin/clang', ['-O2', '-Wall', '-Werror', ...defines, '-o', file, path.join(srcDir, 'lib/pty-session.c')], { encoding: 'utf8' })
     assert.equal(r.status, 0, r.stderr)
+    helpers.set(key, file)
   }
-  return helper
+  return helpers.get(key)
 }
 
 // Runs `bash -c script` under pty-session on a new pty, as the launcher does.
 // Returns the events (lines of fd 4), the output of the pty, and the exit code.
 // fd 3 stands for the socket to the cleanup process.
-function run(script, { onEvent = () => {} } = {}) {
+function run(script, { onEvent = () => {}, defines = [] } = {}) {
   const native = loadNative(nativePath(srcDir))
   const pty = openPty(native, { cols: 80, rows: 24 })
-  const child = spawn(compiled(), ['/bin/bash', '-c', script], { stdio: [pty.slave, pty.slave, pty.slave, 'pipe', 'pipe'], detached: true })
+  const child = spawn(compiled(defines), ['/bin/bash', '-c', script], { stdio: [pty.slave, pty.slave, pty.slave, 'pipe', 'pipe'], detached: true })
   fs.closeSync(pty.slave)
   // fs.read: Bun's tty.ReadStream closes itself on the first EAGAIN.
   let output = ''
@@ -79,6 +82,13 @@ test('pty-session passes the exit code of the program', { skip }, async () => {
   const { result } = run('exit 3')
   const r = await result
   assert.equal(r.code, 3)
+  assert.match(r.events[0], /^pid [0-9]+$/)
+})
+
+test('pty-session passes the exit code of a program that ended before the parent set its group', { skip }, async () => {
+  const { result } = run('exit 4', { defines: ['-DPTY_SESSION_TEST_DELAY_US=300000'] })
+  const r = await result
+  assert.equal(r.code, 4)
   assert.match(r.events[0], /^pid [0-9]+$/)
 })
 

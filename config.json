@@ -29,6 +29,7 @@
     "dl.google.com"
   ],
   "writeAllow": [],
+  "mcpOAuth": [],
   "denyRead": [
     "~/.aws",
     "~/.config/gh",
@@ -50,7 +51,8 @@
     "~/.npm/_logs",
     "~/.zsh_history",
     "~/.bash_history",
-    "~/.local/state/local-sandbox/log"
+    "~/.local/state/local-sandbox/log",
+    "~/.local/state/local-sandbox/mcp-oauth"
   ],
   "claudeReadable": [
     "CLAUDE.md",

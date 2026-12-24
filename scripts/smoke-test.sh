@@ -149,6 +149,15 @@ proc want {name pattern} {
     eof { puts "\nRESULT FAIL $name: ended"; exit 1 }
   }
 }
+# Waits (at most 5 seconds) until the terminal is raw (-icanon), reading the
+# output meanwhile: node and Bun set the mode only once the output is read.
+proc wait_raw {term} {
+  for {set i 0} {$i < 50} {incr i} {
+    expect -timeout 0 -re {.+} {}
+    if {[regexp {(^|\s)-icanon(\s|$)} [exec /bin/stty -f $term -a]]} return
+    after 100
+  }
+}
 log_user 0
 spawn -noecho /bin/bash --norc --noprofile
 set term $spawn_out(slave,name)
@@ -208,6 +217,29 @@ expect "outer> "
 send "kill %1; sleep 3; jobs; echo jobs-\$((1+1))\r"
 # The job's end, then nothing more from jobs (no launcher left stopped).
 want "pty: kill %1 of a stopped job ends it, and no job is left" {(Terminated|Exit 143)[^\r\n]*[\r\n]+jobs-2[\r\n]}
+# The launcher itself stopped from outside (it cannot catch SIGSTOP, and
+# bash puts its own terminal settings back): after fg the terminal is raw
+# again, so a key without Enter reaches the command. The pattern must match
+# the launcher only (a stop of the command goes the Ctrl-Z way).
+send "$env(SBX) /bin/bash --norc --noprofile -c 'echo stop-out; read -rsn1 k; echo key:\$k; read -rsn1 k; echo key2:\$k; exit 4'\r"
+want "pty: stop from outside starts" {stop-out[\r\n]}
+exec /usr/bin/pkill -TSTP -f {libexec/local-sandbox launcher .*stop-out}
+want "pty: TSTP from outside stops the job" {Stopped[^\r\n]*[\r\n]+outer> }
+send "fg\r"
+wait_raw $term
+send "k"
+want "pty: a key without Enter after fg (raw mode again)" {key:k[\r\n]}
+exec /usr/bin/pkill -STOP -f {libexec/local-sandbox launcher .*stop-out}
+want "pty: STOP from outside stops the job" {Stopped[^\r\n]*[\r\n]+outer> }
+send "bg\r"
+expect "outer> "
+send "fg\r"
+wait_raw $term
+send "j"
+want "pty: a key without Enter after bg and fg (raw mode again)" {key2:j[\r\n]}
+expect "outer> "
+send "echo code=\$? same=\$(\[ \"\$(stty -g)\" = \"\$before\" \] && echo yes || echo no)\r"
+want "pty: exit code and terminal settings after a stop from outside" {code=4 same=yes[\r\n]}
 send "exit\r"
 expect eof
 EOF

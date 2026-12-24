@@ -8,7 +8,9 @@ concurrency:
 jobs:
   status-check:
     runs-on: ubuntu-26.04
-    if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    # Not only failure and cancelled: this job was skipped (which passes) when
+    # no runner took the build.
+    if: always() && needs.build.result != 'success'
     timeout-minutes: 10
     permissions: {}
     needs:

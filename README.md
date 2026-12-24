@@ -271,7 +271,18 @@ If the `dir` of an `extraWrite` entry contains the install directory, change one
 
 ### Release (maintainers)
 
-Run the `release` workflow on `main` with the version (`gh workflow run release.yaml -f version=v0.1.0`). It tests, builds, attests, creates the tag and publishes a prerelease. Pushing a tag releases nothing. `main` must be protected (changes only through reviewed pull requests), because users trust what is built from it.
+Push a tag on the head of `main`, then run the `release` workflow on `main`:
+
+```sh
+git fetch origin main
+git tag -s v0.1.0 -m v0.1.0 origin/main
+git push origin v0.1.0
+gh workflow run release.yaml --ref main -f version=v0.1.0
+```
+
+It fails if the tag is not of the head of `main`. It tests, builds, attests and publishes a prerelease. Pushing a tag alone releases nothing.
+
+Users trust what is built from `main`, so check what was merged before you release. The proxy refuses pushes to `main` and merges through REST from the sandbox, but not merges through GraphQL (see "Remaining risks"): unless `main` requires an approval, code in a sandbox with a token for this repository can merge a pull request.
 
 To build and test locally:
 

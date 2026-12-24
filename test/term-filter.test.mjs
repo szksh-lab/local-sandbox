@@ -354,7 +354,45 @@ test('taint takes every state as changed, even one a passed sequence set back', 
   const f = new TermFilter()
   f.push(Buffer.from(`${E}[31m${E}[0m`))
   f.taint()
-  assert.deepEqual(restored(f), [`${E}[0m${E}[?25h${E}(B${E}[?7h`, ['sgr', 'cursor', 'charset', 'autowrap']])
+  assert.deepEqual(restored(f), [`${E}]8;;${E}\\${E}[0m${E}[?25h${E}(B${E}[?7h`, ['link', 'sgr', 'cursor', 'charset', 'autowrap']])
+})
+
+test('restore ends no link without a failed write, even with a link left open', () => {
+  const f = new TermFilter()
+  // push() ends it with the chunk.
+  assert.equal(f.push(Buffer.from(`${E}]8;;https://example.com/${E}\\link`)).toString('latin1'), `${E}]8;;https://example.com/${E}\\link${E}]8;;${E}\\`)
+  f.end()
+  assert.deepEqual(restored(f), ['', []])
+})
+
+test('a link ended after a failed write is not ended again by restore', () => {
+  const set = `${E}[0m${E}[?25h${E}(B${E}[?7h`
+  // The end push() adds to a chunk with a link left open.
+  let f = new TermFilter()
+  f.taint()
+  f.push(Buffer.from(`${set}${E}]8;;https://example.com/${E}\\link`))
+  assert.deepEqual(restored(f), ['', []])
+  // The end the command wrote (and when the link waits to be started again).
+  for (const pre of ['', `${E}]8;;https://example.com/${E}\\a`]) {
+    f = new TermFilter()
+    if (pre) f.push(Buffer.from(pre))
+    f.taint()
+    f.push(Buffer.from(`${set}b${E}]8;;${E}\\`))
+    assert.deepEqual(restored(f), ['', []], pre)
+  }
+  // A failed write after the end takes the link as open again.
+  f = new TermFilter()
+  f.taint()
+  f.push(Buffer.from(`${set}${E}]8;;${E}\\`))
+  f.taint()
+  assert.deepEqual(restored(f)[1], ['link', 'sgr', 'cursor', 'charset', 'autowrap'])
+})
+
+test('restore ends only the link when the other states were set back after a failed write', () => {
+  const f = new TermFilter()
+  f.taint()
+  f.push(Buffer.from(`${E}[0m${E}[?25h${E}(B${E}[?7h`))
+  assert.deepEqual(restored(f), [`${E}]8;;${E}\\`, ['link']])
 })
 
 test('end removes what is held back, and can be called twice', () => {

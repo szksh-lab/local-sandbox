@@ -112,7 +112,7 @@ test('lockTimeoutMessage', () => {
   )
 })
 
-test('describeLock: says nothing about an owner when the lock changed', async () => {
+test('describeLock: tells whether the lock changed, and then says nothing about an owner', async () => {
   const lock = '/s/claude-dir.lock'
   const plain = `cannot take the lock ${lock}; remove it if no launcher is running`
   const rec = ownerRecord({ pid: 5, start: 'S', takenAt: 1 })
@@ -127,12 +127,23 @@ test('describeLock: says nothing about an owner when the lock changed', async ()
   }
   const run = (inos, texts) => describeLock(lock, { inoOf: seq(...inos), readOwner: seq(...texts), kill: gone, startOf: async () => 'S' })
 
-  assert.match(await run([1, 1], [rec, rec]), /is no longer running/)
-  assert.equal(await run([undefined], [undefined]), plain)
-  assert.equal(await run([1, 1], [undefined, undefined]), plain)
-  assert.equal(await run([1, 1], ['{', '{']), plain)
-  assert.equal(await run([1, 2], [rec, other]), plain)
-  assert.equal(await run([1, 2], [rec, rec]), plain)
-  assert.equal(await run([1, 1], [rec, other]), plain)
-  assert.equal(await run([1, undefined], [rec, undefined]), plain)
+  const same = (message) => ({ message, changed: false })
+  const changed = { message: plain, changed: true }
+  const judged = await run([1, 1], [rec, rec])
+  assert.equal(judged.changed, false)
+  assert.match(judged.message, /is no longer running/)
+  // No record: compared at the end too.
+  assert.deepEqual(await run([1, 1], [undefined, undefined]), same(plain))
+  assert.deepEqual(await run([1, 1], ['{', '{']), same(plain))
+  // Removed before or while it was judged.
+  assert.deepEqual(await run([undefined], [undefined]), changed)
+  assert.deepEqual(await run([1, undefined], [rec, undefined]), changed)
+  assert.deepEqual(await run([1, undefined], [undefined, undefined]), changed)
+  // Taken again: another dir or another record.
+  assert.deepEqual(await run([1, 2], [rec, other]), changed)
+  assert.deepEqual(await run([1, 2], [rec, rec]), changed)
+  assert.deepEqual(await run([1, 1], [rec, other]), changed)
+  assert.deepEqual(await run([1, 2], [undefined, undefined]), changed)
+  // Taken just before, and its record written while it was judged.
+  assert.deepEqual(await run([1, 1], [undefined, rec]), changed)
 })

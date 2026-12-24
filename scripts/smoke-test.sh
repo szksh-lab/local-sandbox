@@ -266,19 +266,20 @@ want "pty: kill %1 of a stopped job ends it, and no job is left" {(Terminated|Ex
 # sets the terminal back before it stops (bash would put its own settings
 # back anyway: the log below tells that the launcher did), twice in a row
 # (the listener is set again), and Ctrl-Z of the command between still goes
-# its own way. SIGSTOP cannot be caught. The pattern must match the launcher
+# its own way. Not "Stopped (signal)": stopped by SIGTSTP itself, not by
+# SIGSTOP. SIGSTOP cannot be caught. The pattern must match the launcher
 # only (a stop of the command goes the Ctrl-Z way).
 send "$env(SBX) /bin/bash --norc --noprofile -c 'echo stop-out; while read -rsn1 k; do echo key:\$k; \[ \"\$k\" = q \] && exit 4; done'\r"
 want "pty: stop from outside starts" {stop-out[\r\n]}
 puts "\nLAUNCHER [exec /usr/bin/pgrep -f {libexec/local-sandbox launcher .*stop-out}]"
 exec /usr/bin/pkill -TSTP -f {libexec/local-sandbox launcher .*stop-out}
-want "pty: TSTP from outside stops the job" {Stopped[^\r\n]*[\r\n]+outer> }
+want "pty: TSTP from outside stops the job" {Stopped +[^ (\r\n][^\r\n]*[\r\n]+outer> }
 send "fg\r"
 wait_raw $term
 send "a"
 want "pty: a key without Enter after fg (raw mode again)" {key:a[\r\n]}
 exec /usr/bin/pkill -TSTP -f {libexec/local-sandbox launcher .*stop-out}
-want "pty: TSTP from outside stops the job again" {Stopped[^\r\n]*[\r\n]+outer> }
+want "pty: TSTP from outside stops the job again" {Stopped +[^ (\r\n][^\r\n]*[\r\n]+outer> }
 send "fg\r"
 wait_raw $term
 send "b"

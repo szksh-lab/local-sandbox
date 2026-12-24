@@ -241,12 +241,15 @@ static void allow_writing(int ruleset, int fd) {
   struct stat st;
   if (fstat(fd, &st) < 0) fail("fstat");
   struct landlock_path_beneath_attr rule = {.parent_fd = fd, .allowed_access = S_ISDIR(st.st_mode) ? ON_FILES | ON_DIRS : ON_FILES};
-  if (syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &rule, 0) < 0) fail("landlock_add_rule");
+  if (syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &rule, 0) < 0) {
+    // An anonymous pipe, which needs no rule.
+    if (errno != EBADFD) fail("landlock_add_rule");
+  }
 }
 
 // Refuses writing anywhere but below paths, the sandbox's own /dev and /proc,
-// and the terminals the command gets (/dev/stdout opens them again). The mounts
-// stop most of it already.
+// and the terminals, devices (/dev/null) and named pipes the command gets to
+// write to: /dev/stdout opens them again. The mounts stop most of it already.
 static void restrict_writing(char **paths) {
   struct landlock_ruleset_attr attr = {.handled_access_fs = ON_FILES | ON_DIRS};
   int ruleset = (int)syscall(SYS_landlock_create_ruleset, &attr, sizeof attr, 0);
@@ -260,7 +263,10 @@ static void restrict_writing(char **paths) {
     close(fd);
   }
   for (int fd = 0; fd < 3; fd++) {
-    if (isatty(fd)) allow_writing(ruleset, fd);
+    struct stat st;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || (flags & O_ACCMODE) == O_RDONLY || fstat(fd, &st) < 0) continue;
+    if (S_ISCHR(st.st_mode) || S_ISFIFO(st.st_mode)) allow_writing(ruleset, fd);
   }
   if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) fail("PR_SET_NO_NEW_PRIVS");
   if (syscall(SYS_landlock_restrict_self, ruleset, 0) < 0) fail("landlock_restrict_self");

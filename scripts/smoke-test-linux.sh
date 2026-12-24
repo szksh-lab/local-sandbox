@@ -56,19 +56,31 @@ rm "$home/work/fifo"
 cat >"$tmp/token" <<'TOKEN'
 #!/bin/bash
 [[ $HTTP_PROXY =~ ://([^@]+)@ ]] && echo "${BASH_REMATCH[1]##*:}"
+# git over SSH, whose proxy command srt gives the password.
+cat >"$TMPDIR/ssh" <<'SSH'
+#!/bin/bash
 sleep 2
+SSH
+chmod +x "$TMPDIR/ssh"
+PATH=$TMPDIR:$PATH git ls-remote git@github.com:octocat/Spoon-Knife.git
 TOKEN
 chmod +x "$tmp/token"
-sbx "$tmp/token" >"$tmp/token.out" &
+sbx "$tmp/token" >"$tmp/token.out" 2>/dev/null &
 pid=$!
 for _ in $(seq 100); do
   [ -s "$tmp/token.out" ] && break
   sleep 0.1
 done
+for _ in $(seq 50); do
+  pgrep -f "^/bin/bash .*/ssh .*github.com" >/dev/null && break
+  sleep 0.1
+done
+check "linux: git over SSH is running" 0 "$(status pgrep -f "/ssh .*github.com")"
 match "linux: the password of the proxy" "^.{16}" "$(cat "$tmp/token.out")"
 check "linux: it is in no command line" 0 "$(cat /proc/[0-9]*/cmdline 2>/dev/null | grep -acFf "$tmp/token.out")"
-wait "$pid"
+wait "$pid" || true
 
+check "linux: /dev/stdout and /dev/stderr that are /dev/null" 0 "$(status sbx /bin/bash -c 'echo x >/dev/stdout && echo x >/dev/stderr')"
 check "linux: timeout" "hi" "$(sbx /usr/bin/timeout 5 /bin/echo hi 2>&1)"
 
 # Settings that are not supported.

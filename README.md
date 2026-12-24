@@ -422,6 +422,7 @@ sudo apparmor_parser -r /etc/apparmor.d/local-sandbox-bwrap
 - localhost is the sandbox's own: a server started in the sandbox can be reached from the same sandbox, and nothing outside can be reached or reaches in
 - Unix sockets cannot be used (ssh-agent, docker, D-Bus), nor can the kernel's keyrings
 - Processes of the sandbox do not see others. When the command ends, or the launcher is killed, the kernel ends them all: there is no cleanup process, and nothing is left for `sbx-ps` to find. `FOUND_BY` of `sbx-ps` is `tree`: a descendant of the `bwrap` the launcher started
+- What is mounted outside while the sandbox runs (sshfs, a disk) is not seen in it until you start again
 - `SHELL` in the sandbox is zsh if `/bin/zsh` exists, else bash
 - `env`, `claudeEnv`, `setEnv` and `placeholderEnv` cannot have names starting with `LD_`, or `GLIBC_TUNABLES`
 - `mcpOAuth` opens the browser with `xdg-open`. Where there is none, open the URL it prints
@@ -430,7 +431,6 @@ sudo apparmor_parser -r /etc/apparmor.d/local-sandbox-bwrap
 
 Remaining risks on Linux only:
 
-- What is mounted outside while the sandbox runs (sshfs, a disk) may be seen in it, unless it is below a hidden directory. It cannot be written
 - Named pipes outside that the sandbox sees (in `/tmp`, for one) can be read, which takes what was written for another reader. They cannot be written
 - The files of srt for one start are in `/tmp/local-sandbox-<pid>-<random>/` and can be read in every sandbox of yours, with the key of the CA the proxy uses for that sandbox. No other sandbox trusts that CA
 

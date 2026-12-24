@@ -245,7 +245,8 @@ expect eof
 EOF
 pty_out=$(run /usr/bin/env SBX="$install/bin/sbx" /usr/bin/expect -f "$tmp/pty.exp" 2>&1 || true)
 grep '^RESULT' <<<"$pty_out" | sed 's/^RESULT //' || true
-if [ "$(grep -c '^RESULT ok' <<<"$pty_out")" != 19 ]; then
+# Every check of pty.exp must pass: one RESULT ok per want.
+if [ "$(grep -c '^RESULT ok' <<<"$pty_out")" != "$(grep -c '^want ' "$tmp/pty.exp")" ]; then
   echo "FAIL interactive: [$pty_out]"
   failed=1
 fi

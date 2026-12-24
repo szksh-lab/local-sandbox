@@ -349,6 +349,18 @@ test('an output pty with a filter ends a link the command left open, once', { sk
   assert.equal(stdout.text(), 'a\x1b]8;;https://example.com/\x1b\\link\x1b]8;;\x1b\\')
 })
 
+test('an output pty with a filter ends a link left open when it is closed while the command runs', { skip: process.platform !== 'darwin' }, async () => {
+  const filter = new TermFilter()
+  const { stdout, relay, child } = runOutput("printf '\\033]8;;https://example.com/\\033\\\\link'; sleep 5", { filter })
+  relay.start()
+  while (!stdout.text().includes('link')) await new Promise((resolve) => setTimeout(resolve, 10))
+  // The launcher closes while a process still holds the output pty.
+  await relay.close()
+  await new Promise((resolve) => setImmediate(resolve))
+  process.kill(-child.pid, 'SIGKILL')
+  assert.equal(stdout.text(), '\x1b]8;;https://example.com/\x1b\\link\x1b]8;;\x1b\\')
+})
+
 test('terminalGone is true only once the other side of the terminal is closed', { skip: process.platform !== 'darwin' }, async () => {
   const native = loadNative(nativePath(srcDir))
   const pty = openPty(native, { cols: 80, rows: 24 })

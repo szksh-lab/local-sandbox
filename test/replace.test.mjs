@@ -278,3 +278,10 @@ test('inExistingDir notices a step replaced between its check and entering it', 
   assert.equal(called, false)
   assert.equal(process.cwd(), back)
 })
+
+test('the message of ReplacedError shows LF in the path as \\x0A, and path keeps it', () => {
+  const e = new ReplacedError('/a/x\nsandbox: error: fake')
+  assert.equal(e.message.split('\n').length, 1)
+  assert.ok(e.message.startsWith('/a/x\\x0Asandbox: error: fake was changed'))
+  assert.equal(e.path, '/a/x\nsandbox: error: fake')
+})

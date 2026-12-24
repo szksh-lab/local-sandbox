@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { TermFilter, escapeBytes, escapeConsole, escapeControls } from '../lib/term-filter.mjs'
+import { TermFilter, escapeBytes, escapeConsole, escapeControls, escapeNewlines } from '../lib/term-filter.mjs'
 
 const E = '\x1b'
 
@@ -720,4 +720,10 @@ test('escapeConsole passes each method one escaped string, formatted as util.for
   assert.ok(calls.slice(0, 6).every(({ self }) => self === con))
   // trace is not replaced.
   assert.deepEqual(calls[6], { m: 'trace', args: [`t${E}`], self: con })
+})
+
+test('escapeNewlines escapes LF only, and escapeControls keeps what it wrote', () => {
+  assert.equal(escapeNewlines('/a/x\nsandbox: error: fake\n'), '/a/x\\x0Asandbox: error: fake\\x0A')
+  assert.equal(escapeNewlines('/a/\x1b\r\\b'), '/a/\x1b\r\\b')
+  assert.equal(escapeControls(`removing ${escapeNewlines('/a/x\n\x1b')}\n`), 'removing /a/x\\x0A\\x1B\n')
 })

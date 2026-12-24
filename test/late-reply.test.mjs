@@ -106,10 +106,12 @@ function run(script, { lateReplies = true, foreground = true } = {}) {
   const stdin = new FakeInput()
   const stdout = new FakeOutput()
   const term = { foreground }
-  const relay = new Relay({ native, master: pty.master, input: stdin, output: stdout, isForeground: () => term.foreground, readSize: () => undefined, lateReplies })
+  const logs = []
+  const log = (...a) => logs.push(a.join(' '))
+  const relay = new Relay({ native, master: pty.master, input: stdin, output: stdout, isForeground: () => term.foreground, readSize: () => undefined, lateReplies, log })
   const child = spawn('/bin/bash', ['-c', script], { stdio: ptyStdio(true, pty.slave), detached: true })
   fs.closeSync(pty.slave)
-  return { stdin, stdout, term, relay, child }
+  return { stdin, stdout, term, relay, child, logs }
 }
 
 const pty = { skip: !fs.existsSync(nativePath(srcDir)) && 'needs the native module of node-pty (on Linux scripts/build-pty.sh builds it)' }
@@ -347,5 +349,219 @@ test('the CAN of the query ends a sequence left open in the count too', pty, asy
   const r = await q
   assert.equal(r.result, 'answered')
   assert.equal(r.queries, r.replies)
+  relay.stopInput('exit')
+})
+
+// The check of a stop aborted (the command continued): pty-job's
+// reconcile() aborts it and resumes the input at once, in the same tick.
+// The command echoes what it reads (`cat` on a raw pty without echo).
+const ECHO = 'stty raw -echo; exec cat'
+const echoReady = async (stdin, stdout) => {
+  // Relayed and echoed once the command reads the pty raw.
+  for (let i = 0; !stdout.bytes().includes(b('ready')); i++) {
+    if (i % 20 === 0) answer(stdin, 'ready')
+    await sleep(5)
+  }
+}
+async function abortedCheck(stdin, stdout, relay, { timeoutMs = 2000 } = {}) {
+  await echoReady(stdin, stdout)
+  assert.equal(relay.discard(), true)
+  const ac = new AbortController()
+  const p = relay.confirm({ timeoutMs, signal: ac.signal })
+  while (!stdout.bytes().includes(CONFIRM_QUERY)) await sleep(1)
+  ac.abort()
+  return { p, resumed: relay.resume() }
+}
+const waitLog = (logs, re) => logs.filter((l) => re.test(l))
+const WAIT_START = /the check was aborted: drop the input/
+const WAIT_END = /stop dropping the input after the aborted check/
+const end = async (child, relay) => {
+  child.kill('SIGKILL')
+  await exitOf(child)
+  await relay.close()
+  relay.stopInput('exit')
+}
+
+test('after an aborted check, the input is dropped until the terminal answers its query', darwin, async () => {
+  const { stdin, stdout, relay, child, logs } = run(ECHO)
+  relay.start()
+  const { p, resumed } = await abortedCheck(stdin, stdout, relay)
+  assert.equal(resumed, true)
+  assert.equal((await p).result, 'aborted')
+  answer(stdin, 'AAA')
+  await sleep(50)
+  // The answer, and what came with it in the same read, are dropped.
+  answer(stdin, '\x1b[0nBBB')
+  answer(stdin, 'CCC')
+  while (!stdout.bytes().includes(b('CCC'))) await sleep(5)
+  const out = stdout.bytes()
+  assert.equal(out.includes(b('AAA')), false)
+  assert.equal(out.includes(b('BBB')), false)
+  assert.equal(out.includes(b('\x1b[0n')), false)
+  assert.equal(relay.discarding, false)
+  assert.equal(waitLog(logs, WAIT_START).length, 1)
+  const ends = waitLog(logs, WAIT_END)
+  assert.equal(ends.length, 1)
+  assert.match(ends[0], /answered \(\d+ ms, 10 bytes dropped\)/)
+  await end(child, relay)
+})
+
+test('a second resume() while waiting after an aborted check changes nothing', darwin, async () => {
+  const { stdin, stdout, relay, child, logs } = run(ECHO)
+  relay.start()
+  const { p } = await abortedCheck(stdin, stdout, relay, { timeoutMs: 200 })
+  await p
+  assert.equal(relay.resume(), true)
+  answer(stdin, 'AAA')
+  await sleep(50)
+  assert.equal(stdout.bytes().includes(b('AAA')), false)
+  // No answer: relayed again at the deadline, once.
+  await sleep(300)
+  answer(stdin, 'CCC')
+  while (!stdout.bytes().includes(b('CCC'))) await sleep(5)
+  assert.equal(waitLog(logs, WAIT_START).length, 1)
+  const ends = waitLog(logs, WAIT_END)
+  assert.equal(ends.length, 1)
+  assert.match(ends[0], /timeout/)
+  await end(child, relay)
+})
+
+test('a check aborted before its query relays the input again at once', darwin, async () => {
+  const { stdin, stdout, relay, child, logs } = run(ECHO)
+  relay.start()
+  await echoReady(stdin, stdout)
+  assert.equal(relay.discard(), true)
+  const ac = new AbortController()
+  ac.abort()
+  assert.equal((await relay.confirm({ signal: ac.signal })).skipped, 'aborted')
+  assert.equal(relay.resume(), true)
+  assert.equal(relay.discarding, false)
+  answer(stdin, 'CCC')
+  while (!stdout.bytes().includes(b('CCC'))) await sleep(5)
+  assert.equal(waitLog(logs, WAIT_START).length, 0)
+  await end(child, relay)
+})
+
+test('at the deadline after an aborted check, only the answers up to its query are given up', darwin, async () => {
+  // The command writes a query while the input is dropped.
+  const { stdin, stdout, relay, child } = run("stty raw -echo; sleep 0.4; printf '\\033[5n'; exec cat")
+  relay.start()
+  await sleep(100)
+  assert.equal(relay.discard(), true)
+  const ac = new AbortController()
+  const p = relay.confirm({ timeoutMs: 700, signal: ac.signal })
+  while (!stdout.bytes().includes(CONFIRM_QUERY)) await sleep(1)
+  ac.abort()
+  assert.equal(relay.resume(), true)
+  await p
+  // The command's query reaches the terminal (after the check's).
+  const at = stdout.bytes().indexOf(CONFIRM_QUERY) + CONFIRM_QUERY.length
+  while (!stdout.bytes().subarray(at).includes(b('\x1b[5n'))) await sleep(5)
+  // Past the deadline (700 ms after the check's query).
+  await sleep(600)
+  assert.equal(relay.discarding, false)
+  // The answer to the command's query is still waited for, then this check's.
+  assert.equal(relay.discard(), true)
+  const q = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  answer(stdin, '\x1b[0n')
+  assert.equal(await settled(q), false)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await q).result, 'answered')
+  await end(child, relay)
+})
+
+test('resume() after the deadline of an aborted check relays at once and gives its answer up', darwin, async () => {
+  const { stdin, stdout, relay, child, logs } = run(ECHO)
+  relay.start()
+  const ready = await abortedCheck(stdin, stdout, relay, { timeoutMs: 100 })
+  await ready.p
+  // Stopped again (the wait ends), and continued after the deadline.
+  assert.equal(relay.discard(), true)
+  await sleep(200)
+  assert.equal(relay.resume(), true)
+  assert.equal(relay.discarding, false)
+  answer(stdin, 'CCC')
+  while (!stdout.bytes().includes(b('CCC'))) await sleep(5)
+  // Not waited for by the next check.
+  assert.equal(relay.discard(), true)
+  const q = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await q).result, 'answered')
+  assert.equal(waitLog(logs, WAIT_END).length, 1)
+  assert.match(waitLog(logs, WAIT_END)[0], /dropping the input again/)
+  await end(child, relay)
+})
+
+test('a check while waiting after an aborted one waits for both answers', darwin, async () => {
+  const { stdin, stdout, relay, child } = run(ECHO)
+  relay.start()
+  const { p } = await abortedCheck(stdin, stdout, relay, { timeoutMs: 200 })
+  await p
+  // Stopped again.
+  assert.equal(relay.discard(), true)
+  const q = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  answer(stdin, '\x1b[0n')
+  assert.equal(await settled(q), false)
+  // The deadline of the aborted check passes: still dropped.
+  await sleep(250)
+  assert.equal(relay.discarding, true)
+  answer(stdin, 'AAA\x1b[0n')
+  assert.equal((await q).result, 'answered')
+  await sleep(50)
+  assert.equal(stdout.bytes().includes(b('AAA')), false)
+  await end(child, relay)
+})
+
+test('suspend() while waiting after an aborted check is not undone at the deadline', darwin, async () => {
+  const { stdin, stdout, relay, child, logs } = run(ECHO)
+  relay.start()
+  const { p } = await abortedCheck(stdin, stdout, relay, { timeoutMs: 200 })
+  await p
+  relay.suspend()
+  assert.equal(stdin.raw.at(-1), false)
+  await sleep(300)
+  assert.equal(stdin.raw.at(-1), false)
+  assert.equal(relay.discarding, false)
+  assert.equal(stdin.paused, true)
+  assert.match(waitLog(logs, WAIT_END)[0], /suspended/)
+  await end(child, relay)
+})
+
+test('the end of the input while waiting after an aborted check is not undone at the deadline', darwin, async () => {
+  const { stdin, stdout, relay, child, logs } = run(ECHO)
+  relay.start()
+  const { p } = await abortedCheck(stdin, stdout, relay, { timeoutMs: 200 })
+  await p
+  stdin.emit('end')
+  assert.equal(stdin.raw.at(-1), false)
+  await sleep(300)
+  assert.equal(stdin.raw.at(-1), false)
+  assert.equal(relay.discarding, false)
+  assert.match(waitLog(logs, WAIT_END)[0], /the input stopped/)
+  await end(child, relay)
+})
+
+test('when the command ends while waiting after an aborted check, the check at the end waits for its answer', darwin, async () => {
+  const { stdin, stdout, relay, child } = run(ECHO)
+  relay.start()
+  const { p } = await abortedCheck(stdin, stdout, relay, { timeoutMs: 300 })
+  await p
+  child.kill('SIGKILL')
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  // Past the deadline: still dropped, for the check at the end.
+  await sleep(350)
+  assert.equal(relay.discarding, true)
+  const q = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  // The answer to the aborted check, then this one's.
+  answer(stdin, '\x1b[0n')
+  assert.equal(await settled(q), false)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await q).result, 'answered')
   relay.stopInput('exit')
 })

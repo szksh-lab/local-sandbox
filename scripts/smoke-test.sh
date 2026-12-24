@@ -106,6 +106,49 @@ cat >"$config" <<EOF
 EOF
 match "sclaude" "^args: --add-dir .* --foo"$'\n'"401$" "$(run "$install/bin/sclaude" --foo)"
 
+# Interactive: the sandbox gets a pty of the launcher's, which relays keys,
+# Ctrl-C, output and the window size, and leaves the terminal as it was.
+rm "$config"
+cat >"$tmp/pty.exp" <<'EOF'
+set timeout 20
+proc want {name pattern} {
+  global expect_out spawn_id
+  expect {
+    -re $pattern { puts "\nRESULT ok   $name" }
+    timeout { puts "\nRESULT FAIL $name: timeout"; exit 1 }
+    eof { puts "\nRESULT FAIL $name: ended"; exit 1 }
+  }
+}
+log_user 0
+spawn -noecho /bin/bash --norc --noprofile
+set term $spawn_out(slave,name)
+stty rows 33 columns 101 < $term
+send "PS1='outer> '; before=\$(stty -g)\r"
+expect "outer> "
+send "$env(SBX) /bin/bash --norc --noprofile -c 'echo tty=\$(tty); echo size=\$(stty size); read x; echo got:\$x; trap \"echo winch=\\\$(stty size)\" WINCH; trap \"echo int; exit 7\" INT; echo ready; while :; do sleep 0.2; done'\r"
+want "pty: starts" {tty=(/dev/ttys[0-9]+)[\r\n]}
+if {$expect_out(1,string) eq $term} { puts "\nRESULT FAIL pty: the user's terminal is in the sandbox"; exit 1 }
+want "pty: window size" {size=33 101[\r\n]}
+send "hello\r"
+want "pty: keys and output" {got:hello[\r\n]}
+want "pty: ready" {ready[\r\n]}
+stty rows 20 columns 50 < $term
+want "pty: resize" {winch=20 50[\r\n]}
+send "\003"
+want "pty: Ctrl-C" {int[\r\n]}
+expect "outer> "
+send "echo code=\$? same=\$(\[ \"\$(stty -g)\" = \"\$before\" \] && echo yes || echo no)\r"
+want "pty: exit code and terminal settings" {code=7 same=yes[\r\n]}
+send "exit\r"
+expect eof
+EOF
+pty_out=$(run /usr/bin/env SBX="$install/bin/sbx" /usr/bin/expect -f "$tmp/pty.exp" 2>&1 || true)
+grep '^RESULT' <<<"$pty_out" | sed 's/^RESULT //' || true
+if [ "$(grep -c '^RESULT ok' <<<"$pty_out")" != 7 ]; then
+  echo "FAIL interactive: [$pty_out]"
+  failed=1
+fi
+
 # Refuses places the sandbox can write, in both directions.
 for dir in "$home/opt" "$install/lib"; do
   printf '{"extraWrite":[{"dir":"%s","files":["*.md"]}]}\n' "$dir" >"$config"

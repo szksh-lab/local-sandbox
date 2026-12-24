@@ -32,6 +32,8 @@ codesign --verify "$out/libexec/sandbox-check"
 cp bin/sclaude bin/sbx bin/sbx-ps "$out/bin/"
 cp lib/start.sh lib/inner.sh lib/gh lib/gpg-sign "$out/lib/"
 cp node_modules/@anthropic-ai/sandbox-runtime/vendor/java-proxy-agent/srt-proxy-agent.jar "$out/lib/"
+cp node_modules/node-pty/prebuilds/darwin-arm64/pty.node "$out/lib/"
+codesign --verify "$out/lib/pty.node"
 cp config.json README.md LICENSE "$out/"
 printf '%s\n' "$version" >"$out/VERSION"
 

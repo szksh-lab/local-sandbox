@@ -27,7 +27,7 @@ esac
 
 # 2. Its files must be its own, not links out of it. Without the jar, srt
 # would look for npm outside the sandbox.
-for f in VERSION config.json lib lib/gh lib/gpg-sign lib/inner.sh lib/srt-proxy-agent.jar libexec libexec/local-sandbox; do
+for f in VERSION config.json lib lib/gh lib/gpg-sign lib/inner.sh lib/pty.node lib/srt-proxy-agent.jar libexec libexec/local-sandbox; do
   [ -e "$root/$f" ] || die "$root/$f is missing. Install the whole archive (see README)"
   [ "$(/bin/realpath "$root/$f")" = "$root/$f" ] || die "$root/$f points outside the install directory"
 done
@@ -74,6 +74,19 @@ else
     die "do not cd into $share outside the sandbox (the sandbox writes there). Start with -C <dir> for the sandbox's repos" ;;
   esac
 fi
+
+# The descriptors this script got from its caller beyond stdio are not passed
+# on: one open on the user's terminal would reach the sandbox (the
+# launcher does not close every one when it starts a process). 255 is the one bash reads this
+# script from (close-on-exec): closing it would end the script here.
+# bash 3.2 has no {var}>&-, hence eval.
+for fd_path in /dev/fd/*; do
+  fd=${fd_path##*/}
+  case $fd in
+  0 | 1 | 2 | 255 | *[!0-9]*) continue ;;
+  esac
+  eval "exec $fd>&-"
+done
 
 # 5. Run the launcher.
 export SBX_WORKDIR="$workdir"

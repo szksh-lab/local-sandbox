@@ -4,6 +4,7 @@
   "type": "module",
   "description": "Run Claude Code and commands in an srt sandbox with credentials added by the proxy",
   "dependencies": {
-    "@anthropic-ai/sandbox-runtime": "0.0.84"
+    "@anthropic-ai/sandbox-runtime": "0.0.84",
+    "node-pty": "1.1.0"
   }
 }

@@ -227,6 +227,19 @@ test('a continue while the stop prepares (SIGCONT, Ctrl-C) keeps the launcher go
   }
 })
 
+test('Ctrl-Z after a continue while the stop prepares stops the launcher, as the command is stopped again', async () => {
+  const { c, events, hold } = control()
+  const release = hold()
+  c.onStop()
+  await settle()
+  // Ctrl-C (passed on with SIGCONT), then Ctrl-Z again.
+  c.continued()
+  c.onStop()
+  release()
+  await settle()
+  assert.deepEqual(events, ['stopGroup', 'stop:true', 'stopGroup', 'stopSelf'])
+})
+
 test('a continue before the queued stop starts is not lost', async () => {
   const { c, events, slowForeground } = control()
   const answer = slowForeground()

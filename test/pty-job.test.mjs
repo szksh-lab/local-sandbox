@@ -7,6 +7,11 @@ import { PtyJob, WATCH_MS, parseEvent } from '../lib/pty-job.mjs'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+// SIGSTOP and SIGTSTP of the platform: 17 and 18 on macOS, 19 and 20 on Linux.
+// A stop the launcher cannot undo by itself is told by SIGSTOP (kill -STOP).
+const SIGSTOP = os.constants.signals.SIGSTOP
+const SIGTSTP = os.constants.signals.SIGTSTP
+
 // A stand-in for the Relay: records suspend and resume.
 class FakeRelay {
   calls = []
@@ -174,10 +179,10 @@ for (const cont of [true, false]) {
       },
     })
     send('pid 608')
-    send('stop 19')
+    send(`stop ${SIGTSTP}`)
     await sleep(20)
     if (cont) send('cont')
-    send('stop 19')
+    send(`stop ${SIGTSTP}`)
     await sleep(300)
     assert.equal(stops(), 1)
     // Nothing continued the command or relayed the input before the launcher stopped.
@@ -193,11 +198,11 @@ for (const cont of [true, false]) {
 test('only the last of several stops while draining counts', async () => {
   const { kills, stops, send, events, closed } = setup({ drainMs: 100 })
   send('pid 609')
-  send('stop 19')
+  send(`stop ${SIGTSTP}`)
   await sleep(20)
-  send('stop 19')
+  send(`stop ${SIGTSTP}`)
   await sleep(20)
-  send('stop 19')
+  send(`stop ${SIGTSTP}`)
   await sleep(300)
   assert.equal(stops(), 1)
   assert.deepEqual(kills, [[-609, 'SIGCONT']])
@@ -208,9 +213,9 @@ test('only the last of several stops while draining counts', async () => {
 test('the launcher does not stop if the command continues while draining after a second stop', async () => {
   const { relay, kills, stops, send, events, closed } = setup({ drainMs: 100 })
   send('pid 610')
-  send('stop 19')
+  send(`stop ${SIGTSTP}`)
   await sleep(20)
-  send('stop 19')
+  send(`stop ${SIGTSTP}`)
   await sleep(20)
   send('cont')
   await sleep(300)
@@ -270,9 +275,6 @@ test('after bg the input stays held until the launcher is in the foreground agai
   await closed
 })
 
-// SIGSTOP and SIGTSTP of the platform: 17 and 18 on macOS.
-const SIGSTOP = os.constants.signals.SIGSTOP
-const SIGTSTP = os.constants.signals.SIGTSTP
 const conts = (kills, pid) => kills.filter(([p, sig]) => p === -pid && sig === 'SIGCONT').length
 
 test('a command stopped by SIGSTOP stays stopped when the launcher cannot stop', async () => {

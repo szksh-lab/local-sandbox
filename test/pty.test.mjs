@@ -54,6 +54,13 @@ test('readTostop reads tostop of the terminal on fd, and undefined for no termin
     assert.equal(readTostop(pty.slave), true)
     assert.equal(spawnSync('/bin/stty', ['-tostop'], { stdio: [pty.slave, 'ignore', 'ignore'] }).status, 0)
     assert.equal(readTostop(pty.slave), false)
+    // A write-only descriptor of the terminal (as `2>/dev/tty`).
+    const wo = fs.openSync(pty.path, 'w')
+    try {
+      assert.equal(readTostop(wo), false)
+    } finally {
+      fs.closeSync(wo)
+    }
     assert.equal(readTostop(file), undefined)
   } finally {
     fs.closeSync(file)

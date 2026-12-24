@@ -1,0 +1,159 @@
+#!/bin/bash
+# List the processes in local-sandbox's sandboxes, including the ones left
+# after sclaude / sbx exited (outside the sandbox).
+#
+#   sbx-ps
+#
+# It finds them by the markers the launcher puts in the sandbox's profile
+# (libexec/sandbox-check, compiled by sbx-approve), and the processes of
+# versions without markers by their environment (LOCAL_SANDBOX=1). See README.
+set -euo pipefail
+
+die() {
+  echo "sbx-ps: $*" >&2
+  exit 1
+}
+warn() {
+  echo "sbx-ps: warning: $*" >&2
+}
+
+case ${1-} in
+-h | --help)
+  /usr/bin/sed -n '2,9p' "${BASH_SOURCE[0]}"
+  exit 0
+  ;;
+"") ;;
+*) die "unknown argument: $1" ;;
+esac
+
+[ -z "${LOCAL_SANDBOX-}" ] || die "run sbx-ps outside the sandbox"
+
+copy_re='^([0-9a-f]{40}|[0-9a-f]{64})-[0-9]{14}$'
+
+state="$HOME/.local/state/local-sandbox"
+self=$(/bin/realpath "${BASH_SOURCE[0]}") || die "cannot resolve the script path"
+root=$(/usr/bin/dirname "$(/usr/bin/dirname "$self")")
+current=
+if [ -d "$state" ]; then
+  state=$(cd "$state" && /bin/pwd -P)
+  [ "$(/usr/bin/dirname "$root")" = "$state/installed" ] && [[ $(/usr/bin/basename "$root") =~ $copy_re ]] ||
+    die "$self is not in an approved copy. Run $state/current/bin/sbx-ps"
+  if [ -e "$state/current" ]; then
+    current=$(/usr/bin/basename "$(/bin/realpath "$state/current")")
+  fi
+fi
+
+helper="$root/libexec/sandbox-check"
+[ -f "$helper" ] && [ ! -L "$helper" ] && [ -x "$helper" ] || helper=
+if [ -n "$helper" ] && "$helper" --self; then
+  die "run sbx-ps outside the sandbox"
+fi
+
+# The marker files: probe, local-sandbox and the copies' own.
+marker="$state/marker"
+markers=()
+versions=()
+if [ -n "$helper" ]; then
+  if [ -f "$marker/probe" ] && [ ! -L "$marker/probe" ] && [ -f "$marker/local-sandbox" ] && [ ! -L "$marker/local-sandbox" ]; then
+    markers=("$marker/probe" "$marker/local-sandbox")
+    for f in "$marker"/*; do
+      name=${f##*/}
+      [[ $name =~ $copy_re ]] && [ -f "$f" ] && [ ! -L "$f" ] || continue
+      versions+=("$name")
+      markers+=("$f")
+    done
+  else
+    warn "not searching by the markers: the marker files are missing (starting sclaude or sbx once creates them)"
+  fi
+else
+  warn "not searching by the markers: no helper (Command Line Tools were missing, or an earlier sbx-approve installed this copy). Install it again with $state/current/bin/sbx-approve"
+fi
+
+uid=$(/usr/bin/id -u)
+pids=$(/bin/ps -axo pid=,uid= | /usr/bin/awk -v uid="$uid" '$2 == uid { print $1 }')
+
+# Pids in a sandbox (with the helper), and the ones found by the markers.
+sandboxed=" "
+found=()
+unchecked=()
+if [ -n "$helper" ]; then
+  out=$(printf '%s\n' "$pids" | "$helper" ${markers[@]+"${markers[@]}"}) || die "the helper failed"
+  while read -r pid probe ls rest; do
+    [ -n "$pid" ] || continue
+    if [ "$probe" = "?" ]; then
+      unchecked+=("$pid")
+      continue
+    fi
+    sandboxed+="$pid "
+    [ ${#markers[@]} -gt 0 ] && [ "$probe" = 0 ] && [ "$ls" = 1 ] || continue
+    version=unknown
+    n=0
+    i=0
+    for r in $rest; do
+      if [ "$r" = 1 ]; then
+        n=$((n + 1))
+        version=${versions[$i]}
+      fi
+      i=$((i + 1))
+    done
+    [ "$n" = 1 ] || version=unknown
+    [ "$version" != "$current" ] || version="$version (current)"
+    found+=("$pid"$'\t'marker$'\t'"$version")
+  done <<<"$out"
+fi
+
+# Processes with LOCAL_SANDBOX=1 in their environment (versions without
+# markers). ps -E does not show the environment of system commands.
+by_marker=" "
+for row in ${found[@]+"${found[@]}"}; do
+  by_marker+="${row%%$'\t'*} "
+done
+while read -r pid cmd; do
+  case " $pids " in *[[:space:]]"$pid"[[:space:]]*) ;; *) continue ;; esac
+  case $by_marker in *" $pid "*) continue ;; esac
+  if [ -n "$helper" ]; then
+    case $sandboxed in *" $pid "*) ;; *) continue ;; esac
+  fi
+  case " $cmd " in *" LOCAL_SANDBOX=1 "*) ;; *) continue ;; esac
+  version=unknown
+  if [[ " $cmd " =~ \ SBX_SRC_DIR=([^ ]+)\  ]]; then
+    src=${BASH_REMATCH[1]}
+    name=${src##*/}
+    if [ "$src" = "$state/installed/$name" ] && [[ $name =~ $copy_re ]]; then
+      version=$name
+      # Self-reported: shown only when the markers were not searched, when
+      # the current version's processes are found here too.
+      if [ "$name" = "$current" ] && [ ${#markers[@]} -eq 0 ]; then
+        version="$version (current?)"
+      fi
+    fi
+  fi
+  found+=("$pid"$'\t'env$'\t'"$version")
+done < <(/bin/ps -E -axww -o pid=,command=)
+
+for pid in ${unchecked[@]+"${unchecked[@]}"}; do
+  warn "could not check whether pid $pid is in a sandbox"
+done
+
+rows=()
+for row in ${found[@]+"${found[@]}"}; do
+  pid=${row%%$'\t'*}
+  # lstart is 24 characters wide in the C locale. ps escapes control
+  # characters in command.
+  info=$(LC_ALL=C /bin/ps -o lstart=,command= -p "$pid") || continue
+  cmd=${info:24}
+  cmd=${cmd#"${cmd%%[! ]*}"}
+  rows+=("$pid"$'\t'"${info:0:24}"$'\t'"${row#*$'\t'}"$'\t'"$cmd")
+done
+
+if [ ${#rows[@]} -eq 0 ]; then
+  echo "no sandbox processes"
+  exit 0
+fi
+{
+  printf 'PID\tSTARTED\tFOUND_BY\tVERSION\tCOMMAND\n'
+  printf '%s\n' "${rows[@]}" | /usr/bin/sort -n
+} | /usr/bin/awk -F '\t' '
+  # column(1) refuses long lines; the command is the last field, unpadded.
+  { for (i = 1; i <= 4; i++) { f[NR, i] = $i; if (length($i) > w[i]) w[i] = length($i) }; c[NR] = $5 }
+  END { for (r = 1; r <= NR; r++) { for (i = 1; i <= 4; i++) printf "%-*s  ", w[i], f[r, i]; print c[r] } }'

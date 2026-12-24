@@ -113,6 +113,11 @@ while IFS= read -r -d '' entry; do
   case $name in
   node_modules | node_modules/* | */node_modules/*) die "node_modules must not be committed: $name" ;;
   esac
+  # libexec is built at install (and left out of the diff below, at any depth).
+  # macOS paths are case-insensitive.
+  case $(printf '%s' "$name" | /usr/bin/tr '[:upper:]' '[:lower:]') in
+  libexec | libexec/* | */libexec | */libexec/*) die "libexec must not be committed: $name" ;;
+  esac
 done < <(g ls-tree -r -z --full-tree "$tree")
 
 tmp=$(/usr/bin/mktemp -d "$state/tmp/approve.XXXXXX")
@@ -159,9 +164,9 @@ fi
   echo "  from $repo ($commit)"
   echo "  against ${prev}"
   echo
-  /usr/bin/diff -ruN -x node_modules "$prev" "$tmp/new" || true
+  /usr/bin/diff -ruN -x node_modules -x libexec "$prev" "$tmp/new" || true
   # diff does not show modes: list the executable files of both sides.
-  exec_list() { (cd "$1" && /usr/bin/find . -path ./node_modules -prune -o -type f -perm +111 -print | /usr/bin/sort); }
+  exec_list() { (cd "$1" && /usr/bin/find . \( -path ./node_modules -o -path ./libexec \) -prune -o -type f -perm +111 -print | /usr/bin/sort); }
   echo
   echo "Executable files (- before, + after):"
   # diff exits 1 when the lists differ (always on the first install).
@@ -188,12 +193,22 @@ while IFS= read -r -d '' link; do
   esac
 done < <(/usr/bin/find "$dest" -type l -print0)
 
+# The helper of sbx-ps (sandbox_check), from the approved source. Without the
+# Command Line Tools sbx-ps searches by the environment only.
+if /usr/bin/xcode-select -p >/dev/null 2>&1; then
+  /bin/mkdir "$dest/libexec"
+  /usr/bin/clang -O2 -o "$dest/libexec/sandbox-check" "$dest/lib/sandbox-check.c" ||
+    echo "sbx-approve: warning: cannot compile lib/sandbox-check.c; sbx-ps will search by the environment only" >&2
+else
+  echo "sbx-approve: warning: no Command Line Tools (xcode-select --install); sbx-ps will search by the environment only" >&2
+fi
+
 /bin/ln -sfh "$dest" "$state/current"
 installed_dest=$dest
 dest= # keep it
 echo "Installed $installed_dest"
 echo "current -> $installed_dest"
-for cmd in sclaude sbx sbx-approve; do
+for cmd in sclaude sbx sbx-approve sbx-ps; do
   if [ ! -e "$HOME/.local/bin/$cmd" ]; then
     echo "Link it once: ln -s $state/current/bin/$cmd ~/.local/bin/$cmd"
   fi

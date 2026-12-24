@@ -691,3 +691,22 @@ test('runCommand reads the history again for each run', async () => {
   }
   assert.throws(() => runCommand([path.join(d, 'safe/env')], ctx), /cannot use the history/)
 })
+
+test('PATH directories with a place of the history in them are skipped, regular files too', () => {
+  const d = tmp()
+  const bin = path.join(d, 'bin')
+  exe(path.join(bin, 'jq'))
+  exe(path.join(d, 'safe/tool'))
+  fs.symlinkSync(bin, path.join(d, 'binlink'))
+  const places = (files) => writablePlaces({}, d, { version: 1, extraWrite: [{ dir: bin, files }] })
+  const logs = []
+  const r = filteredPathInfo(`${bin}:${d}/binlink:${d}/safe`, places(['*']), (m) => logs.push(m))
+  assert.equal(r.path, `${d}/safe`)
+  assert.match(r.skipped[0].reason, new RegExp(`^${bin}/jq is ${bin}/jq, where the sandbox could write before \\(extraWrite dir ${bin}, files \\*\\)`))
+  // Through a symlink to the dir: matched by its real path.
+  assert.equal(r.skipped[1].dir, `${d}/binlink`)
+  assert.equal(logs.length, 2)
+  // Not matching the patterns, or without the history: kept.
+  assert.equal(filteredPath(`${bin}:${d}/safe`, places(['*.md'])), `${bin}:${d}/safe`)
+  assert.equal(filteredPath(`${bin}:${d}/safe`, writablePlaces({}, d, { version: 1, extraWrite: [] })), `${bin}:${d}/safe`)
+})

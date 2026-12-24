@@ -1,0 +1,22 @@
+---
+name: pull_request
+on: pull_request
+permissions: {}
+concurrency:
+  group: ${{ github.workflow }}--${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  status-check:
+    runs-on: ubuntu-26.04
+    if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    timeout-minutes: 10
+    permissions: {}
+    needs:
+      - build
+    steps:
+      - run: exit 1
+
+  build:
+    uses: ./.github/workflows/wc_build.yaml
+    permissions:
+      contents: read

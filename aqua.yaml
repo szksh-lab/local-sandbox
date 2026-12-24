@@ -1,7 +1,7 @@
 ---
 # aqua - Declarative CLI Version Manager
 # https://aquaproj.github.io/
-# The versions the launcher uses outside the sandbox.
+# The tools to develop and build local-sandbox.
 checksum:
   enabled: true
   require_checksum: true
@@ -9,5 +9,4 @@ registries:
   - type: standard
     ref: v4.581.1 # renovate: depName=aquaproj/aqua-registry
 packages:
-  - name: nodejs/node@v26.15.1
-  - name: suzuki-shunsuke/ghtkn@v0.4.3
+  - name: oven-sh/bun@bun-v1.5.0

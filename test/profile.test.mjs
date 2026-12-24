@@ -58,26 +58,26 @@ test('oauth callback rules allow one port', () => {
   assert.throws(() => oauthCallbackRules('47391'))
 })
 
-const copy = `${'a'.repeat(40)}-20261224081240`
+const version = 'v1.2.3'
 
-test('markerRules allows the marker directory and denies local-sandbox and the copy', () => {
-  assert.deepEqual(markerRules('/Users/u/.local/state/local-sandbox/marker', copy).slice(1), [
+test('markerRules allows the marker directory and denies local-sandbox and the version', () => {
+  assert.deepEqual(markerRules('/Users/u/.local/state/local-sandbox/marker', version).slice(1), [
     '(allow file-read-data (subpath "/Users/u/.local/state/local-sandbox/marker"))',
     '(deny file-read-data (literal "/Users/u/.local/state/local-sandbox/marker/local-sandbox"))',
-    `(deny file-read-data (literal "/Users/u/.local/state/local-sandbox/marker/${copy}"))`,
+    `(deny file-read-data (literal "/Users/u/.local/state/local-sandbox/marker/${version}"))`,
   ])
 })
 
-test('markerRules accepts a SHA-256 tree', () => {
-  assert.doesNotThrow(() => markerRules('/m', `${'b'.repeat(64)}-20261224081240`))
+test('markerRules accepts prereleases and development versions', () => {
+  for (const v of ['v1.2.3-1', 'v1.2.3-rc.1+x', `v0.0.0-${'a'.repeat(40)}`]) assert.doesNotThrow(() => markerRules('/m', v), v)
 })
 
 test('markerRules refuses unexpected paths and names', () => {
-  assert.throws(() => markerRules('m', copy))
-  assert.throws(() => markerRules('/m"x', copy))
-  assert.throws(() => markerRules('/m\\x', copy))
-  assert.throws(() => markerRules('/m\nx', copy))
+  assert.throws(() => markerRules('m', version))
+  assert.throws(() => markerRules('/m"x', version))
+  assert.throws(() => markerRules('/m\\x', version))
+  assert.throws(() => markerRules('/m\nx', version))
   assert.throws(() => markerRules('/m', 'local-sandbox'))
-  assert.throws(() => markerRules('/m', `${'a'.repeat(39)}-20261224081240`))
-  assert.throws(() => markerRules('/m', `${copy}"`))
+  assert.throws(() => markerRules('/m', 'v1/../x'))
+  assert.throws(() => markerRules('/m', `${version}"`))
 })

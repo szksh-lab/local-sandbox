@@ -346,3 +346,29 @@ test('mcpOAuth is appended, and its store is in the default denyRead', () => {
   assert.deepEqual(config.mcpOAuth, [{ url: 'https://a.example/mcp' }])
   assert.ok(config.denyRead.includes('~/.local/state/local-sandbox/mcp-oauth'))
 })
+
+test('an install directory in a place the sandbox writes fails', () => {
+  const home = tmpHome()
+  const install = path.join(home, '.local/share/local-sandbox/cache/x')
+  fs.mkdirSync(install, { recursive: true })
+  fs.copyFileSync(path.join(srcDir, 'config.json'), path.join(install, 'config.json'))
+  assert.throws(() => loadConfig({ srcDir: install, home, env: {} }), /is installed in .*overlaps/)
+  // Through a symlink too.
+  const link = path.join(home, 'link')
+  fs.symlinkSync(install, link)
+  assert.throws(() => loadConfig({ srcDir: link, home, env: {} }), /is installed in .*overlaps/)
+})
+
+test('extraWrite and the install directory cannot overlap in either direction', () => {
+  const home = tmpHome()
+  const install = path.join(home, 'tools/local-sandbox/v1')
+  fs.mkdirSync(path.join(install, 'lib'), { recursive: true })
+  fs.mkdirSync(path.join(home, 'tools/local-sandbox/v10'))
+  fs.copyFileSync(path.join(srcDir, 'config.json'), path.join(install, 'config.json'))
+  for (const dir of ['~/tools', '~/tools/local-sandbox/v1', '~/tools/local-sandbox/v1/lib']) {
+    writeUser(home, { extraWrite: [{ dir, files: ['*.md'] }] })
+    assert.throws(() => loadConfig({ srcDir: install, home, env: {} }), /is installed in .*overlaps/, dir)
+  }
+  writeUser(home, { extraWrite: [{ dir: '~/tools/local-sandbox/v10', files: ['*.md'] }] })
+  assert.doesNotThrow(() => loadConfig({ srcDir: install, home, env: {} }))
+})

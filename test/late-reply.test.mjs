@@ -567,3 +567,123 @@ test('when the command ends while waiting after an aborted check, the check at t
   assert.equal((await q).result, 'answered')
   relay.stopInput('exit')
 })
+
+// The launcher went to the background after the check of a stop aborted
+// (stopped from outside, then bg): the outer shell reads the answer to its
+// query. pty-job's reconcile() aborts the check, then suspends the input.
+const GIVE_UP = /give up the answer to the aborted check: suspended/
+const backAndStopAgain = async (stdin, stdout, relay, term) => {
+  term.foreground = true
+  assert.equal(relay.resume(), true)
+  answer(stdin, 'CCC')
+  while (!stdout.bytes().includes(b('CCC'))) await sleep(5)
+  assert.equal(relay.discard(), true)
+  // Not the promise itself: the caller answers before it settles.
+  return { q: relay.confirm({ timeoutMs: 2000 }) }
+}
+
+test('after an aborted check and suspend(), the next check does not wait for its answer', pty, async () => {
+  const { stdin, stdout, relay, child, term, logs } = run(ECHO)
+  relay.start()
+  const { p } = await abortedCheck(stdin, stdout, relay)
+  await p
+  term.foreground = false
+  relay.suspend()
+  const { q } = await backAndStopAgain(stdin, stdout, relay, term)
+  await sleep(10)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await q).result, 'answered')
+  assert.equal(waitLog(logs, GIVE_UP).length, 1)
+  assert.match(waitLog(logs, GIVE_UP)[0], /\(1\)$/)
+  await end(child, relay)
+})
+
+test('suspend() right after an aborted check, without resume(), gives its answer up', pty, async () => {
+  const { stdin, stdout, relay, child, term, logs } = run(ECHO)
+  relay.start()
+  await echoReady(stdin, stdout)
+  assert.equal(relay.discard(), true)
+  const ac = new AbortController()
+  const p = relay.confirm({ timeoutMs: 2000, signal: ac.signal })
+  while (!stdout.bytes().includes(CONFIRM_QUERY)) await sleep(1)
+  ac.abort()
+  term.foreground = false
+  relay.suspend()
+  assert.equal((await p).result, 'aborted')
+  const { q } = await backAndStopAgain(stdin, stdout, relay, term)
+  await sleep(10)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await q).result, 'answered')
+  assert.equal(waitLog(logs, GIVE_UP).length, 1)
+  await end(child, relay)
+})
+
+test('after an aborted check and suspend(), a stop continued before its check relays at once', pty, async () => {
+  const { stdin, stdout, relay, child, term, logs } = run(ECHO)
+  relay.start()
+  const { p } = await abortedCheck(stdin, stdout, relay)
+  await p
+  term.foreground = false
+  relay.suspend()
+  term.foreground = true
+  assert.equal(relay.resume(), true)
+  // Stopped again, and continued while draining (before the deadline).
+  assert.equal(relay.discard(), true)
+  assert.equal(relay.resume(), true)
+  assert.equal(relay.discarding, false)
+  answer(stdin, 'CCC')
+  while (!stdout.bytes().includes(b('CCC'))) await sleep(5)
+  assert.equal(waitLog(logs, WAIT_START).length, 1)
+  await end(child, relay)
+})
+
+test('suspend() after an aborted check gives up only the answers up to its query', pty, async () => {
+  // The command writes a query after the check's.
+  const { stdin, stdout, relay, child, term } = run("stty raw -echo; sleep 0.4; printf '\\033[5n'; exec cat")
+  relay.start()
+  await sleep(100)
+  assert.equal(relay.discard(), true)
+  const ac = new AbortController()
+  const p = relay.confirm({ timeoutMs: 2000, signal: ac.signal })
+  while (!stdout.bytes().includes(CONFIRM_QUERY)) await sleep(1)
+  ac.abort()
+  assert.equal(relay.resume(), true)
+  await p
+  const at = stdout.bytes().indexOf(CONFIRM_QUERY) + CONFIRM_QUERY.length
+  while (!stdout.bytes().subarray(at).includes(b('\x1b[5n'))) await sleep(5)
+  term.foreground = false
+  relay.suspend()
+  term.foreground = true
+  assert.equal(relay.resume(), true)
+  assert.equal(relay.discard(), true)
+  const q = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  // The answer to the command's query, then this check's.
+  answer(stdin, '\x1b[0n')
+  assert.equal(await settled(q), false)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await q).result, 'answered')
+  await end(child, relay)
+})
+
+test('suspend() after the answer to an aborted check came gives nothing up', pty, async () => {
+  const { stdin, stdout, relay, child, term, logs } = run(ECHO)
+  relay.start()
+  await echoReady(stdin, stdout)
+  assert.equal(relay.discard(), true)
+  const ac = new AbortController()
+  const p = relay.confirm({ timeoutMs: 2000, signal: ac.signal })
+  while (!stdout.bytes().includes(CONFIRM_QUERY)) await sleep(1)
+  ac.abort()
+  await p
+  // The answer comes before resume(): the wait is still set, with nothing to wait for.
+  answer(stdin, '\x1b[0n')
+  term.foreground = false
+  relay.suspend()
+  assert.equal(waitLog(logs, GIVE_UP).length, 0)
+  const { q } = await backAndStopAgain(stdin, stdout, relay, term)
+  await sleep(10)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await q).result, 'answered')
+  await end(child, relay)
+})

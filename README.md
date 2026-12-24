@@ -281,9 +281,23 @@ Older versions were installed from a clone with `sbx-approve`, which is gone. Yo
 
 If the `dir` of an `extraWrite` entry contains the install directory, change one of them.
 
+### Test (maintainers)
+
+The CI of pull requests runs on Linux, because GitHub's macOS runners are often not available. It runs only the unit tests that need no macOS: it does not build the archive or start a sandbox, and it does not check that you did. Run everything on a Mac with Apple silicon before you merge a pull request, except one that changes only documents. Merge the latest `main` into its branch first:
+
+```sh
+bun install --frozen-lockfile --ignore-scripts
+bun test
+scripts/build.sh
+scripts/smoke-test.sh
+```
+
+- Run them outside the sandbox: a sandbox cannot start another. The code of the pull request then runs with your permissions, so read the diff first. If you do not trust the author, run them only after you have found nothing harmful in it
+- Renovate merges its updates without this, those of srt and Bun too. So run the same on the head of `main` before you release
+
 ### Release (maintainers)
 
-Push a tag on the head of `main`, then run the `release` workflow on `main`:
+Test the head of `main` on a Mac (see "Test"). Push a tag on it, then run the `release` workflow on `main`:
 
 ```sh
 git fetch origin main
@@ -292,18 +306,9 @@ git push origin v0.1.0
 gh workflow run release.yaml --ref main -f version=v0.1.0
 ```
 
-It fails if the tag is not of the head of `main`. It tests, builds, attests and publishes a prerelease. Pushing a tag alone releases nothing.
+It fails if the tag is not of the head of `main`. It tests, builds, attests and publishes a prerelease. It runs on a macOS runner: if none takes the job, re-run the failed job. Pushing a tag alone releases nothing.
 
 Users trust what is built from `main`, so check what was merged before you release. The proxy refuses pushes to `main` and merges through REST from the sandbox, but not merges through GraphQL (see "Remaining risks"): unless `main` requires an approval, code in a sandbox with a token for this repository can merge a pull request.
-
-To build and test locally:
-
-```sh
-bun install --frozen-lockfile --ignore-scripts
-bun test
-scripts/build.sh
-scripts/smoke-test.sh
-```
 
 ### Dependency alerts (maintainers)
 

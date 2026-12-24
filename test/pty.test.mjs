@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { Relay, foregroundOf, loadNative, nativePath, openPty, ptyStdio } from '../lib/pty.mjs'
+import { Relay, foregroundOf, loadNative, nativePath, nonPtyPlan, openPty, ptyStdio, setOutputOnly } from '../lib/pty.mjs'
 
 const srcDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 
@@ -122,4 +122,69 @@ test('the terminal leaves raw mode when the command lets the pty go but keeps ru
   await new Promise((resolve) => child.on('exit', resolve))
   await relay.close()
   assert.deepEqual(stdin.raw, [true, false])
+})
+
+test('nonPtyPlan gives /dev/null for a terminal stdin and output ptys for terminal outputs', () => {
+  const t = (rdev) => ({ isTTY: true, rdev })
+  const no = { isTTY: false }
+  // sbx make & (all on one terminal): one pty for stdout and stderr.
+  assert.deepEqual(nonPtyPlan({ stdin: t(5), stdout: t(5), stderr: t(5) }), { stdin: 'ignore', stdout: 0, stderr: 0, ptys: [{ fd: 1 }] })
+  // sbx git log | less: stderr alone, relayed to the launcher's stderr.
+  assert.deepEqual(nonPtyPlan({ stdin: t(5), stdout: no, stderr: t(5) }), { stdin: 'ignore', stdout: 'inherit', stderr: 0, ptys: [{ fd: 2 }] })
+  // echo x | sbx cmd
+  assert.deepEqual(nonPtyPlan({ stdin: no, stdout: t(5), stderr: t(5) }), { stdin: 'inherit', stdout: 0, stderr: 0, ptys: [{ fd: 1 }] })
+  // stderr on another terminal: a pty each.
+  assert.deepEqual(nonPtyPlan({ stdin: no, stdout: t(5), stderr: t(6) }), { stdin: 'inherit', stdout: 0, stderr: 1, ptys: [{ fd: 1 }, { fd: 2 }] })
+  // No terminal: no pty.
+  assert.deepEqual(nonPtyPlan({ stdin: no, stdout: no, stderr: no }), { stdin: 'inherit', stdout: 'inherit', stderr: 'inherit', ptys: [] })
+  assert.deepEqual(nonPtyPlan({ stdin: t(5), stdout: no, stderr: no }), { stdin: 'ignore', stdout: 'inherit', stderr: 'inherit', ptys: [] })
+})
+
+function runOutput(script, { size = { columns: 90, rows: 25 }, onResize } = {}) {
+  const native = loadNative(nativePath(srcDir))
+  const pty = openPty(native, { cols: size.columns, rows: size.rows, mode: 'w' })
+  setOutputOnly(pty.slave)
+  const stdout = new FakeOutput()
+  const relay = new Relay({ native, master: pty.master, output: stdout, size, onResize })
+  const child = spawn('/bin/bash', ['-c', script], { stdio: ['ignore', pty.slave, pty.slave], detached: true })
+  fs.closeSync(pty.slave)
+  return { stdout, relay, child }
+}
+
+test('an output pty passes the bytes as they are, cannot be read, and is no controlling terminal', { skip: process.platform !== 'darwin' }, async () => {
+  const { stdout, relay, child } = runOutput(
+    '[ -t 1 ] && echo isatty; stty size <&1; printf "a\\nb\\n"; read -t 1 x <&2 || echo read-failed; (exec 3</dev/tty) 2>/dev/null || echo no-ctty',
+  )
+  relay.start()
+  const code = await new Promise((resolve) => child.on('exit', resolve))
+  await relay.waitEnd(1000)
+  // Without input, ending the pty and closing do not touch an input.
+  await relay.close()
+  assert.equal(code, 0)
+  const out = stdout.text()
+  assert.match(out, /isatty\n/)
+  assert.match(out, /25 90\n/)
+  assert.match(out, /a\nb\n/)
+  assert.doesNotMatch(out, /\r/)
+  assert.match(out, /read-failed/)
+  assert.match(out, /no-ctty/)
+})
+
+test('an output pty is resized, and onResize is called only when the size changes', { skip: process.platform !== 'darwin' }, async () => {
+  let resized = 0
+  const { stdout, relay, child } = runOutput('sleep 0.6; stty size <&1', { onResize: () => resized++ })
+  relay.start()
+  relay.resize({ columns: 90, rows: 25 })
+  assert.equal(resized, 0)
+  stdout.columns = 50
+  stdout.rows = 20
+  stdout.emit('resize')
+  assert.equal(resized, 1)
+  relay.resize({ columns: 50, rows: 20 })
+  assert.equal(resized, 1)
+  const code = await new Promise((resolve) => child.on('exit', resolve))
+  await relay.waitEnd(1000)
+  await relay.close()
+  assert.equal(code, 0)
+  assert.match(stdout.text(), /20 50/)
 })

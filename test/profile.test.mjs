@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { appendProfileRules, markerRules, noTtyRules, oauthCallbackRules, ptyRules, ttyRules } from '../lib/profile.mjs'
+import { appendProfileRules, assertNewSandbox, markerRules, noTtyRules, oauthCallbackRules, ptyRules, ttyRules } from '../lib/profile.mjs'
 
 const restrictTtys = (wrapped, tty) => appendProfileRules(wrapped, ttyRules(tty), { pty: true })
 
@@ -113,4 +113,15 @@ test('no-tty rules deny every terminal and TIOCSTI', () => {
   // It can be appended without srt's pty rules.
   const out = appendProfileRules(cmd('(version 1)\n(deny default)'), noTtyRules())
   assert.match(out, /\(regex #"\^\/dev\/ttys"\)\)/)
+})
+
+test('assertNewSandbox accepts the command srt makes for a new sandbox', () => {
+  assertNewSandbox(`env A=1 /usr/bin/sandbox-exec -p '(version 1)' bash -c 'a'`)
+  assertNewSandbox(`/usr/bin/env /usr/bin/sandbox-exec -p '(version 1)' bash -c 'a'`)
+})
+
+test('assertNewSandbox refuses a command that may run without a new sandbox', () => {
+  for (const w of [`/bin/sh -pc '/usr/bin/sandbox-exec -p x /usr/bin/true; exec env /usr/bin/sandbox-exec -p y bash -c a' /bin/sh`, `bash -c 'a'`, ` env /usr/bin/sandbox-exec`]) {
+    assert.throws(() => assertNewSandbox(w), /does not start a sandbox of its own/)
+  }
 })

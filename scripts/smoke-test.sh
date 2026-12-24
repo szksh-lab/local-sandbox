@@ -76,15 +76,27 @@ match "the Java agent" "-javaagent:$install/lib/srt-proxy-agent.jar" "$(sbx /bin
 check ".env and BUN_* are not passed on" "-" "$(sbx /bin/bash -c 'echo "${SBX_FROM_DOTENV-}-${BUN_OPTIONS-}"')"
 check "nothing else ran outside" "" "$(cat "$tmp/ran" 2>/dev/null)"
 
-# A process left after sbx exits is found with its version.
-sbx /bin/bash -c '(sleep 120 </dev/null >/dev/null 2>&1 &)'
-ps_out=$(run "$install/bin/sbx-ps")
+# A process detached in a running sandbox is found with its version, and is
+# ended when sbx exits. The command waits (30 seconds at most) for $tmp/go.
+# shellcheck disable=SC2016
+sbx /bin/bash -c '(sleep 120 </dev/null >/dev/null 2>&1 &); for _ in $(seq 300); do [ -e "$1" ] && break; sleep 0.1; done' - "$tmp/go" >/dev/null 2>"$tmp/sbx-stderr" &
+sbx_pid=$!
+ps_out=
+for _ in $(seq 100); do
+  ps_out=$(run "$install/bin/sbx-ps")
+  grep -q 'sleep 120' <<<"$ps_out" && break
+  sleep 0.2
+done
 left=$(awk '/sleep 120/ { print $1; exit }' <<<"$ps_out")
 line=$(grep 'sleep 120' <<<"$ps_out" || true)
 case $line in
 *marker*"$version_want (current)"*) echo "ok   sbx-ps" ;;
 *) echo "FAIL sbx-ps: [$ps_out]"; failed=1 ;;
 esac
+: >"$tmp/go"
+wait "$sbx_pid" || true
+check "no warning about processes left" "" "$(grep 'processes left' "$tmp/sbx-stderr" || true)"
+check "the process left is ended when sbx exits" "no sandbox processes" "$(run "$install/bin/sbx-ps" 2>/dev/null)"
 
 config=$home/.config/local-sandbox/config.json
 mkdir -p "$(dirname "$config")"

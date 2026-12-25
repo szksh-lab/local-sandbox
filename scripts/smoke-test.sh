@@ -184,6 +184,8 @@ proc wait_raw {term} {
   }
 }
 log_user 0
+# The terminal's output, hidden above, for a failure: -a logs it all the same.
+log_file -noappend -a $env(PTY_LOG)
 spawn -noecho /bin/bash --norc --noprofile
 set term $spawn_out(slave,name)
 stty rows 33 columns 101 < $term
@@ -341,7 +343,13 @@ want "pty: exit code and terminal settings after a stop from outside" {code=4 sa
 send "exit\r"
 expect eof
 EOF
-pty_out=$(run /usr/bin/env SBX="$install/bin/sbx" /usr/bin/expect -f "$tmp/pty.exp" 2>&1 || true)
+launcher_log=$home/.local/state/local-sandbox/log/launcher.log
+launcher_lines_before=0
+if [ -f "$launcher_log" ]; then launcher_lines_before=$(($(wc -l <"$launcher_log"))); fi
+# Whether a check of pty failed, apart from the checks before.
+failed_before=$failed
+failed=
+pty_out=$(run /usr/bin/env SBX="$install/bin/sbx" PTY_LOG="$tmp/pty.log" /usr/bin/expect -f "$tmp/pty.exp" 2>&1 || true)
 grep '^RESULT' <<<"$pty_out" | sed 's/^RESULT //' || true
 # Every check of pty.exp must pass: one RESULT ok per want.
 if [ "$(grep -c '^RESULT ok' <<<"$pty_out")" != "$(grep -c '^want ' "$tmp/pty.exp")" ]; then
@@ -352,7 +360,38 @@ fi
 # (two), and not on Ctrl-Z of the command (it stops itself without it).
 launcher_pid=$(sed -n 's/^LAUNCHER \([0-9]*\).*/\1/p' <<<"$pty_out")
 check "pty: the launcher handled each SIGTSTP from outside" 2 \
-  "$(grep -c "\[${launcher_pid:-none}\] pty-job: SIGTSTP from outside" "$home/.local/state/local-sandbox/log/launcher.log" || true)"
+  "$(grep -c "\[${launcher_pid:-none}\] pty-job: SIGTSTP from outside" "$launcher_log" || true)"
+pty_failed=$failed
+failed=${failed_before:-$failed}
+
+show_tail() { # <title> <max lines> <file>: the end of a file, with CR removed and other controls made visible
+  if [ ! -s "$3" ]; then
+    printf -- '--- pty: %s ---\n(none)\n' "$1"
+    return
+  fi
+  # awk 1 ends the last line (a prompt has no newline), after cat -v: BSD awk
+  # stops a line at NUL.
+  tr -d '\r' <"$3" | cat -v | awk 1 >"$tmp/show"
+  local n
+  n=$(($(wc -l <"$tmp/show")))
+  if [ "$n" -le "$2" ]; then
+    printf -- '--- pty: %s (%d lines) ---\n' "$1" "$n"
+  else
+    printf -- '--- pty: %s (the last %d of %d lines) ---\n' "$1" "$2" "$n"
+  fi
+  tail -n "$2" "$tmp/show"
+}
+# On a failure of pty, what the terminal showed and what the launchers logged
+# meanwhile, before the later checks write more to launcher.log.
+if [ -n "$pty_failed" ]; then
+  : >"$tmp/launcher-pty.log"
+  if [ -f "$launcher_log" ]; then
+    tail -n "+$((launcher_lines_before + 1))" "$launcher_log" >"$tmp/launcher-pty.log" || true
+  fi
+  show_tail "the terminal output" 100 "$tmp/pty.log" || true
+  show_tail "launcher.log written during the pty checks" 50 "$tmp/launcher-pty.log" || true
+  echo "--- pty: end ---"
+fi
 
 if [ "$os" = Linux ]; then
   # shellcheck source=scripts/smoke-test-linux.sh

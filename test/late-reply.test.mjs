@@ -105,10 +105,15 @@ function run(script, { lateReplies = true, foreground = true } = {}) {
   const pty = openPty(native, { cols: 90, rows: 25 })
   const stdin = new FakeInput()
   const stdout = new FakeOutput()
-  const term = { foreground }
+  // `checks`: how often the relay asked whether it is in the foreground.
+  const term = { foreground, checks: 0 }
   const logs = []
   const log = (...a) => logs.push(a.join(' '))
-  const relay = new Relay({ native, master: pty.master, input: stdin, output: stdout, isForeground: () => term.foreground, readSize: () => undefined, lateReplies, log })
+  const isForeground = () => {
+    term.checks++
+    return term.foreground
+  }
+  const relay = new Relay({ native, master: pty.master, input: stdin, output: stdout, isForeground, readSize: () => undefined, lateReplies, log })
   const child = spawn('/bin/bash', ['-c', script], { stdio: ptyStdio(true, pty.slave), detached: true })
   fs.closeSync(pty.slave)
   return { stdin, stdout, term, relay, child, logs }
@@ -571,7 +576,7 @@ test('when the command ends while waiting after an aborted check, the check at t
 // The launcher went to the background after the check of a stop aborted
 // (stopped from outside, then bg): the outer shell reads the answer to its
 // query. pty-job's reconcile() aborts the check, then suspends the input.
-const GIVE_UP = /give up the answer to the aborted check: suspended/
+const GIVE_UP = /the input goes to the outer shell: give up the answers not read yet/
 const backAndStopAgain = async (stdin, stdout, relay, term) => {
   term.foreground = true
   assert.equal(relay.resume(), true)
@@ -637,7 +642,7 @@ test('after an aborted check and suspend(), a stop continued before its check re
   await end(child, relay)
 })
 
-test('suspend() after an aborted check gives up only the answers up to its query', pty, async () => {
+test('suspend() after an aborted check gives up the answers to the queries of the command too', pty, async () => {
   // The command writes a query after the check's.
   const { stdin, stdout, relay, child, term } = run("stty raw -echo; sleep 0.4; printf '\\033[5n'; exec cat")
   relay.start()
@@ -658,9 +663,7 @@ test('suspend() after an aborted check gives up only the answers up to its query
   assert.equal(relay.discard(), true)
   const q = relay.confirm({ timeoutMs: 2000 })
   await sleep(10)
-  // The answer to the command's query, then this check's.
-  answer(stdin, '\x1b[0n')
-  assert.equal(await settled(q), false)
+  // The outer shell read the answer to the command's query: this check's only.
   answer(stdin, '\x1b[0n')
   assert.equal((await q).result, 'answered')
   await end(child, relay)
@@ -708,4 +711,223 @@ test('suspend() after the deadline of an aborted check, without resume(), gives 
   assert.equal((await q).result, 'answered')
   assert.equal(waitLog(logs, GIVE_UP).length, 1)
   await end(child, relay)
+})
+
+// The launcher in the background (bg): the outer shell reads the answers to
+// what is written meanwhile.
+const UNCOUNTED = /back in the foreground: the queries written in the background were not counted/
+const QUERY = '\x1b[5n'
+const stopCheck = async (stdin, relay) => {
+  // Ctrl-Z: the check, answered, then the input goes to the outer shell.
+  assert.equal(relay.discard(), true)
+  relay.holdOutput()
+  const p = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await p).result, 'answered')
+  relay.suspend()
+}
+const toBackground = (relay, term) => {
+  // bg: reconcile() in the background.
+  term.foreground = false
+  relay.suspend({ background: true })
+  relay.releaseOutput()
+}
+const shown = async (stdout, s, from = 0) => {
+  while (!stdout.bytes().subarray(from).includes(b(s))) await sleep(5)
+}
+// fg, and Ctrl-Z again: the terminal answers the new query at once.
+const nextCheck = async (stdin, relay, term) => {
+  term.foreground = true
+  assert.equal(relay.resume(), true)
+  assert.equal(relay.discard(), true)
+  // Not the promise itself: the caller answers before it settles.
+  const p = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  return { p }
+}
+
+test('a query the command writes in the background is not waited for by the next check', pty, async () => {
+  const { stdin, stdout, term, relay, child, logs } = run("sleep 0.3; printf 'Q\\033[5n'; exec sleep 5")
+  relay.start()
+  await sleep(50)
+  await stopCheck(stdin, relay)
+  toBackground(relay, term)
+  await shown(stdout, 'Q' + QUERY)
+  const { p } = await nextCheck(stdin, relay, term)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await p).result, 'answered')
+  assert.equal(waitLog(logs, UNCOUNTED).length, 1)
+  assert.match(waitLog(logs, UNCOUNTED)[0], /\(1\)$/)
+  assert.equal(waitLog(logs, GIVE_UP).length, 0)
+  await end(child, relay)
+})
+
+test('a query in the output held for the check, written after bg, is not counted', pty, async () => {
+  const { stdin, stdout, term, relay, child, logs } = run("sleep 0.2; printf 'H\\033[5n'; exec sleep 5")
+  relay.start()
+  await sleep(50)
+  await stopCheck(stdin, relay)
+  // Written by the command while the launcher is stopped: held.
+  await sleep(300)
+  assert.equal(stdout.bytes().includes(b('H')), false)
+  toBackground(relay, term)
+  await shown(stdout, 'H' + QUERY)
+  const { p } = await nextCheck(stdin, relay, term)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await p).result, 'answered')
+  assert.equal(waitLog(logs, UNCOUNTED).length, 1)
+  assert.match(waitLog(logs, UNCOUNTED)[0], /\(1\)$/)
+  assert.equal(waitLog(logs, GIVE_UP).length, 0)
+  await end(child, relay)
+})
+
+test('suspend() gives up the answer to a query written before it', pty, async () => {
+  const { stdin, stdout, term, relay, child, logs } = run("sleep 0.1; printf '\\033[5n'; exec sleep 5")
+  relay.start()
+  await shown(stdout, QUERY)
+  // The terminal has not answered yet: the outer shell reads the answer.
+  term.foreground = false
+  relay.suspend({ background: true })
+  assert.equal(waitLog(logs, GIVE_UP).length, 1)
+  assert.match(waitLog(logs, GIVE_UP)[0], /\(1\)$/)
+  const { p } = await nextCheck(stdin, relay, term)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await p).result, 'answered')
+  await end(child, relay)
+})
+
+test('a query written after fg is waited for by the next check', pty, async () => {
+  const { stdin, stdout, term, relay, child } = run("sleep 0.3; printf '\\033[5n'; exec sleep 5")
+  relay.start()
+  await sleep(50)
+  term.foreground = false
+  relay.suspend({ background: true })
+  await sleep(50)
+  term.foreground = true
+  assert.equal(relay.resume(), true)
+  await shown(stdout, QUERY)
+  assert.equal(relay.discard(), true)
+  const p = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  answer(stdin, '\x1b[0n')
+  assert.equal(await settled(p), false)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await p).result, 'answered')
+  await end(child, relay)
+})
+
+test('a query the launcher notes in the background is not waited for', pty, async () => {
+  const { stdin, term, relay, child, logs } = run('exec sleep 5')
+  relay.start()
+  await sleep(50)
+  term.foreground = false
+  relay.suspend({ background: true })
+  relay.noteOutput(`sandbox: warning: ${QUERY}\n`)
+  const { p } = await nextCheck(stdin, relay, term)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await p).result, 'answered')
+  assert.equal(waitLog(logs, UNCOUNTED).length, 1)
+  await end(child, relay)
+})
+
+test('in the background, whether the launcher is back in front is asked at most once in 100 ms', pty, async () => {
+  const { stdin, term, relay, child, logs } = run('exec sleep 5')
+  relay.start()
+  await sleep(50)
+  term.foreground = false
+  relay.suspend({ background: true })
+  await sleep(150)
+  const checks = term.checks
+  relay.noteOutput(QUERY)
+  relay.noteOutput(QUERY)
+  assert.equal(term.checks, checks + 1)
+  // Back in front without reading the input: asked again, and counted.
+  await sleep(150)
+  term.foreground = true
+  relay.noteOutput(QUERY)
+  assert.equal(term.checks, checks + 2)
+  assert.match(waitLog(logs, UNCOUNTED)[0], /\(2\)$/)
+  assert.equal(relay.discard(), true)
+  const p = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  answer(stdin, '\x1b[0n')
+  assert.equal(await settled(p), false)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await p).result, 'answered')
+  await end(child, relay)
+})
+
+test('after the command ended in the background, a query written back in front is waited for at the end', pty, async () => {
+  const { stdin, term, relay, child } = run('true')
+  relay.start()
+  term.foreground = false
+  relay.suspend({ background: true })
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  // fg: the closed relay does not read the input again until the check.
+  await sleep(150)
+  term.foreground = true
+  relay.noteOutput(`sandbox: warning: ${QUERY}\n`)
+  const p = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  answer(stdin, '\x1b[0n')
+  assert.equal(await settled(p), false)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await p).result, 'answered')
+  relay.stopInput('exit')
+})
+
+test('suspend() back in front before the input is read gives up a query counted meanwhile', pty, async () => {
+  const { stdin, stdout, term, relay, child, logs } = run("sleep 0.3; printf '\\033[5n'; exec sleep 5")
+  relay.start()
+  await sleep(50)
+  term.foreground = false
+  relay.suspend({ background: true })
+  // fg without SIGCONT: the input is not read yet, the query is counted.
+  await sleep(150)
+  term.foreground = true
+  await shown(stdout, QUERY)
+  // kill -TSTP of the launcher: the outer shell reads the answer.
+  relay.suspend()
+  assert.equal(waitLog(logs, GIVE_UP).length, 1)
+  assert.match(waitLog(logs, GIVE_UP)[0], /\(1\)$/)
+  const { p } = await nextCheck(stdin, relay, term)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await p).result, 'answered')
+  await end(child, relay)
+})
+
+test('the command ended while the launcher was stopped, then bg: the held output is not waited for at the end', pty, async () => {
+  // The command ends once its output is shown (the end of the pty comes
+  // after what is held: here the pty must stay open meanwhile, which
+  // pty-session does for the launcher).
+  const { stdin, stdout, term, relay, child, logs } = run("sleep 0.2; printf 'H\\033[5n'; exec sleep 5")
+  relay.start()
+  await sleep(50)
+  await stopCheck(stdin, relay)
+  await sleep(300)
+  assert.equal(stdout.bytes().includes(b('H')), false)
+  // The end of the command (PtyJob#end) before the reconcile() of SIGCONT:
+  // the held output is written, its query counted, then given up.
+  term.foreground = false
+  relay.releaseOutput()
+  await shown(stdout, 'H' + QUERY)
+  relay.noteBackground()
+  assert.equal(waitLog(logs, GIVE_UP).length, 1)
+  relay.noteOutput(`sandbox: warning: ${QUERY}\n`)
+  child.kill('SIGKILL')
+  await exitOf(child)
+  await relay.waitEnd(1000)
+  await relay.close()
+  // fg during the cleanup: the check at the end waits for its own answer only.
+  await sleep(150)
+  term.foreground = true
+  const p = relay.confirm({ timeoutMs: 2000 })
+  await sleep(10)
+  answer(stdin, '\x1b[0n')
+  assert.equal((await p).result, 'answered')
+  assert.match(waitLog(logs, UNCOUNTED)[0], /\(1\)$/)
+  relay.stopInput('exit')
 })

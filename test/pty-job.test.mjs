@@ -13,14 +13,17 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const SIGSTOP = os.constants.signals.SIGSTOP
 const SIGTSTP = os.constants.signals.SIGTSTP
 
-// A stand-in for the Relay: records suspend, resume and refresh.
+// A stand-in for the Relay: records suspend, resume and refresh (and the
+// options of suspend, apart).
 class FakeRelay {
   calls = []
+  suspendArgs = []
   suspended = false
   discarding = false
   drainMs = 0
-  suspend() {
+  suspend(opts) {
     this.calls.push('suspend')
+    this.suspendArgs.push(opts)
     this.suspended = true
     this.discarding = false
   }
@@ -31,6 +34,9 @@ class FakeRelay {
   }
   refresh() {
     this.calls.push('refresh')
+  }
+  noteBackground() {
+    this.calls.push('noteBackground')
   }
   async drain() {
     this.calls.push('drain')
@@ -151,6 +157,28 @@ test('a signal before the pid goes to pty-session if it ended first', async () =
   // After end() the group ids may belong to other groups.
   job.signal('SIGTERM')
   assert.deepEqual(kills, [[-500, 'SIGINT']])
+})
+
+test('in the background, reconcile() tells the relay that the launcher is there', async () => {
+  const { relay, job, events, closed } = setup({ foreground: false })
+  job.reconcile()
+  assert.deepEqual(relay.suspendArgs.at(-1), { background: true })
+  events.end()
+  await closed
+  job.end()
+})
+
+test('after end(), reconcile() in the background notes it to the relay, and in front does nothing', async () => {
+  const { relay, state, job, events, closed } = setup({ foreground: false })
+  events.end()
+  await closed
+  job.end()
+  const before = relay.calls.length
+  job.reconcile()
+  assert.deepEqual(relay.calls.slice(before), ['noteBackground'])
+  state.foreground = true
+  job.reconcile()
+  assert.deepEqual(relay.calls.slice(before), ['noteBackground'])
 })
 
 test('no signal goes to the command after end()', async () => {

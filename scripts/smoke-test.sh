@@ -259,6 +259,18 @@ want "pty: TERM reaches the command" {got-term[\r\n]}
 expect "outer> "
 send "echo code=\$?\r"
 want "pty: the command's exit code after TERM" {code=9[\r\n]}
+# The command that handles a signal to the launcher keeps the network: srt,
+# whose handlers would run before the launcher's, does not stop its proxy then.
+send "$env(SBX) /bin/bash --norc --noprofile -c 'trap \"echo got-term; echo net=\\\$(/usr/bin/curl -sS -m 20 -o /dev/null -w %{http_code} https://registry.npmjs.org/zod 2>&1); exit 8\" TERM; echo netcheck-term; while :; do sleep 0.2; done'\r"
+want "pty: network after TERM starts" {netcheck-term[\r\n]}
+exec /usr/bin/pkill -TERM -f {libexec/local-sandbox launcher .*netcheck-term}
+want "pty: network after TERM" {net=200[\r\n]}
+expect "outer> "
+send "$env(SBX) /bin/bash --norc --noprofile -c 'trap \"echo got-int; echo net=\\\$(/usr/bin/curl -sS -m 20 -o /dev/null -w %{http_code} https://registry.npmjs.org/zod 2>&1); exit 8\" INT; echo netcheck-int; while :; do sleep 0.2; done'\r"
+want "pty: network after INT starts" {netcheck-int[\r\n]}
+exec /usr/bin/pkill -INT -f {libexec/local-sandbox launcher .*netcheck-int}
+want "pty: network after INT" {net=200[\r\n]}
+expect "outer> "
 # In the background the launcher must neither stop (SIGTTOU) nor put its
 # terminal settings over the outer shell's when it exits.
 send "$env(SBX) /bin/bash --norc --noprofile -c 'echo started; sleep 2; exit 6'\r"

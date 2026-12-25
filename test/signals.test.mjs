@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { deferSignals } from '../lib/signals.mjs'
+import { deferSignals, holdSignals } from '../lib/signals.mjs'
 import { makeTmpdir } from './tmpdir.mjs'
 
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT']
@@ -97,6 +97,97 @@ test('release() without a signal resolves to undefined and removes the handlers'
   assert.equal(await release(), undefined)
   assert.deepEqual(
     SIGNALS.map((s) => process.listenerCount(s)),
+    before,
+  )
+})
+
+// holdSignals: SIGINT and SIGTERM from the end of srt's start to the
+// launcher's handlers.
+const HELD = ['SIGINT', 'SIGTERM']
+
+// A child that holds HELD, replacing srt's listeners (process.once, added
+// after the list of those to keep), and gets sig in synchronous code: sent to
+// itself, or from outside after it prints ready. Then:
+// - settle: it settles and prints what it received
+// - hand over: it adds the next handler, releases, and prints what reached it
+function holdScript(before, self, sig, then) {
+  return `
+import fs from 'node:fs'
+import { execFile } from 'node:child_process'
+import { holdSignals } from ${JSON.stringify(moduleUrl)}
+const [, sent] = process.argv.slice(1)
+const signals = ${JSON.stringify(HELD)}
+${before}
+const keep = new Map(signals.map((s) => [s, process.listeners(s)]))
+let srt = 0
+for (const s of signals) process.once(s, () => srt++)
+const hold = holdSignals(signals, { replacing: keep })
+const counts = signals.map((s) => process.listenerCount(s)).join(',')
+${self ? `process.kill(process.pid, ${JSON.stringify(sig)})` : "fs.writeSync(1, 'ready\\n')"}
+const end = Date.now() + ${self ? 50 : 10_000}
+while (Date.now() < end && ${self ? 'true' : '!fs.existsSync(sent)'}) {}
+${
+  then === 'settle'
+    ? `await hold.settle()
+const got = hold.received()
+hold.release()`
+    : `const got = []
+for (const s of signals) process.on(s, (x) => got.push(x))
+hold.release()
+await new Promise((r) => setTimeout(r, 100))`
+}
+fs.writeSync(1, JSON.stringify({ counts, srt, got, after: signals.map((s) => process.listenerCount(s)) }) + '\\n')
+`
+}
+
+function lastLine(out) {
+  return JSON.parse(out.trim().split('\n').at(-1))
+}
+
+for (const [name, before] of Object.entries(BEFORE)) {
+  test(`holdSignals: a signal sent to itself in synchronous code is received after settle() (${name})`, async () => {
+    const r = await runChild(holdScript(before, true, 'SIGTERM', 'settle'), path.join(tmpdir(), 'x'))
+    assert.equal(r.code, 0)
+    assert.deepEqual(lastLine(r.out), { counts: '1,1', srt: 0, got: 'SIGTERM', after: [0, 0] })
+  })
+}
+
+for (const sig of HELD) {
+  for (const name of ['top-level', 'child process']) {
+    test(`holdSignals: ${sig} from outside in synchronous code is received after settle() (${name})`, async () => {
+      const x = path.join(tmpdir(), 'x')
+      const r = await runChild(holdScript(BEFORE[name], false, sig, 'settle'), x, (child) => {
+        child.kill(sig)
+        fs.writeFileSync(`${x}.sent`, '')
+      })
+      assert.equal(r.code, 0)
+      assert.deepEqual(lastLine(r.out), { counts: '1,1', srt: 0, got: sig, after: [0, 0] })
+    })
+
+    test(`holdSignals: ${sig} from outside in synchronous code reaches the next handler once, after release() (${name})`, async () => {
+      const x = path.join(tmpdir(), 'x')
+      const r = await runChild(holdScript(BEFORE[name], false, sig, 'hand over'), x, (child) => {
+        child.kill(sig)
+        fs.writeFileSync(`${x}.sent`, '')
+      })
+      assert.equal(r.code, 0)
+      assert.deepEqual(lastLine(r.out), { counts: '1,1', srt: 0, got: [sig], after: [1, 1] })
+    })
+  }
+}
+
+test('holdSignals: release() removes only its handlers, and received() is undefined without a signal', () => {
+  const before = HELD.map((s) => process.listenerCount(s))
+  const hold = holdSignals(HELD)
+  assert.deepEqual(
+    HELD.map((s) => process.listenerCount(s)),
+    before.map((n) => n + 1),
+  )
+  assert.equal(hold.received(), undefined)
+  hold.release()
+  hold.release()
+  assert.deepEqual(
+    HELD.map((s) => process.listenerCount(s)),
     before,
   )
 })

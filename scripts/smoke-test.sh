@@ -159,7 +159,25 @@ cat >"$config" <<EOF
   "inject": [{ "url": "https://registry.npmjs.org", "headers": [{ "name": "X-Smoke-Test", "fixed": "1" }] }]
 }
 EOF
-match "sclaude" "^args: --add-dir .* --foo"$'\n'".*(Bad credentials|Maximum number of login attempts exceeded)" "$(run "$install/bin/sclaude" --foo)"
+# srt refuses the connection when api.github.com resolves only to loopback,
+# as it sometimes did on the Linux runners of CI. Its debug log has the
+# addresses it refused: show them, and try again, only for that refusal.
+for attempt in 1 2 3; do
+  out=$(run env SRT_DEBUG=1 "$install/bin/sclaude" --foo 2>"$tmp/sclaude-stderr") || true
+  grep -v '^\[SandboxDebug\] ' "$tmp/sclaude-stderr" >&2 || true
+  [[ $out == *'resolved to a loopback address'* ]] || break
+  echo "note sclaude: attempt $attempt: refused: resolved to a loopback address"
+  if grep -qF 'Denied address(es) for' "$tmp/sclaude-stderr"; then
+    grep -F 'Denied address(es) for' "$tmp/sclaude-stderr" | sed "s/^/note sclaude: attempt $attempt: /"
+  else
+    echo "note sclaude: attempt $attempt: no \"Denied address(es)\" line in the debug log of srt"
+  fi
+  if [ "$attempt" -lt 3 ]; then
+    echo "note sclaude: retrying in 30s"
+    sleep 30
+  fi
+done
+match "sclaude" "^args: --add-dir .* --foo"$'\n'".*(Bad credentials|Maximum number of login attempts exceeded)" "$out"
 
 # Interactive: the sandbox gets a pty of the launcher's, which relays keys,
 # Ctrl-C, output and the window size, and leaves the terminal as it was.

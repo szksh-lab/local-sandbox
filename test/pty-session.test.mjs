@@ -26,12 +26,17 @@ function compiled(defines = []) {
 }
 
 // Runs `bash -c script` under pty-session on a new pty, as the launcher does.
-// Returns the events (lines of fd 4), the output of the pty, and the exit code.
+// Returns the helper (child), and once it ends the events (lines of fd 4), the
+// output of the pty, the exit code, and what the program wrote to fd 3 with
+// the ms from the spawn to its first data (reaperFirstAfter).
 // fd 3 stands for the socket to the cleanup process.
 function run(script, { onEvent = () => {}, defines = [] } = {}) {
   const native = loadNative(nativePath(srcDir))
   const pty = openPty(native, { cols: 80, rows: 24 })
-  const child = spawn(compiled(defines), ['/bin/bash', '-c', script], { stdio: [pty.slave, pty.slave, pty.slave, 'pipe', 'pipe'], detached: true })
+  // Compiled before the clock starts: the first build of defines takes time.
+  const helper = compiled(defines)
+  const spawnedAt = Date.now()
+  const child = spawn(helper, ['/bin/bash', '-c', script], { stdio: [pty.slave, pty.slave, pty.slave, 'pipe', 'pipe'], detached: true })
   fs.closeSync(pty.slave)
   // fs.read: Bun's tty.ReadStream closes itself on the first EAGAIN.
   let output = ''
@@ -49,8 +54,13 @@ function run(script, { onEvent = () => {}, defines = [] } = {}) {
   }
   read()
   // When the other end of fd 3 (the cleanup socket) closes.
+  let reaperData = ''
+  let reaperFirstAfter
   const reaperEnd = new Promise((resolve) => {
-    child.stdio[3].on('data', () => {})
+    child.stdio[3].on('data', (d) => {
+      reaperFirstAfter ??= Date.now() - spawnedAt
+      reaperData += d
+    })
     child.stdio[3].on('close', () => resolve(Date.now()))
   })
   const events = []
@@ -73,8 +83,9 @@ function run(script, { onEvent = () => {}, defines = [] } = {}) {
       try {
         fs.closeSync(pty.master)
       } catch {}
-      return { ...exit, reaperClosedAt, events, output }
+      return { ...exit, reaperClosedAt, reaperData, reaperFirstAfter, events, output }
     })(),
+    child,
   }
 }
 
@@ -85,11 +96,44 @@ test('pty-session passes the exit code of the program', { skip }, async () => {
   assert.match(r.events[0], /^pid [0-9]+$/)
 })
 
-test('pty-session passes the exit code of a program that ended before the parent set its group', { skip }, async () => {
-  const { result } = run('exit 4', { defines: ['-DPTY_SESSION_TEST_DELAY_US=300000'] })
+test('the program does not run until the parent has given its group the foreground', { skip }, async () => {
+  // The parent waits 2 s after the fork. Were the child to set its group
+  // itself, the program would run at once.
+  const { result } = run('echo ran >&3; echo "pid=$$ $(ps -o pgid=,tpgid= -p $$)"; exit 4', { defines: ['-DPTY_SESSION_TEST_DELAY_US=2000000'] })
   const r = await result
   assert.equal(r.code, 4)
-  assert.match(r.events[0], /^pid [0-9]+$/)
+  assert.equal(r.reaperData, 'ran\n')
+  assert.ok(r.reaperFirstAfter >= 1500, `the program ran ${r.reaperFirstAfter} ms after the spawn`)
+  const pid = Number(/^pid ([0-9]+)$/.exec(r.events[0])[1])
+  const m = /pid=([0-9]+)\s+([0-9]+)\s+([0-9]+)/.exec(r.output)
+  assert.ok(m, r.output)
+  assert.deepEqual([Number(m[1]), Number(m[2]), Number(m[3])], [pid, pid, pid])
+})
+
+test('a child ended before it had its group: pty-session passes the signal, and tells no pid', { skip }, async () => {
+  // The parent waits 2 s after the fork, before it sets the child's group.
+  const { result, child } = run('echo ran >&3; sleep 5', { defines: ['-DPTY_SESSION_TEST_DELAY_US=2000000'] })
+  let pid
+  for (let i = 0; i < 150 && !pid; i++) {
+    const r = spawnSync('/usr/bin/pgrep', ['-P', String(child.pid)], { encoding: 'utf8' })
+    pid = Number(r.stdout.trim().split('\n')[0]) || undefined
+    if (!pid) await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.ok(pid, 'no child of pty-session')
+  process.kill(pid, 'SIGTERM')
+  const r = await result
+  assert.equal(r.code, 128 + 15)
+  assert.deepEqual(r.events, [])
+  assert.equal(r.reaperData, '')
+})
+
+test('the program does not run when pty-session fails before it starts it', { skip }, async () => {
+  const { result } = run('echo ran >&3', { defines: ['-DPTY_SESSION_TEST_FAIL_BEFORE_GO'] })
+  const r = await result
+  assert.equal(r.code, 125)
+  assert.deepEqual(r.events, [])
+  assert.equal(r.reaperData, '')
+  assert.match(r.output, /failing before the program starts/)
 })
 
 test('pty-session ends with 128 + the signal that ended the program', { skip }, async () => {
